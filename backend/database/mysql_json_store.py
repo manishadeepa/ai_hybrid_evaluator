@@ -86,7 +86,7 @@ def _connect_args(configuration: dict) -> dict:
     if ssl_mode == "DISABLED":
         connect_args["ssl_disabled"] = True
     elif ssl_mode == "REQUIRED":
-        connect_args["ssl"] = {}
+        connect_args["ssl"] = {"check_hostname": False}
     elif ssl_mode == "VERIFY_CA":
         connect_args["ssl_verify_cert"] = True
     elif ssl_mode == "VERIFY_IDENTITY":
