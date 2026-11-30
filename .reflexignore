@@ -1,0 +1,113 @@
+# =============================================================================
+# .reflexignore — Reflex Cloud Deployment Exclusions
+# =============================================================================
+#
+# This file tells Reflex Cloud what NOT to upload when deploying.
+# Format: one glob pattern per line. Lines starting with # are comments.
+#
+# IMPORTANT: Do NOT exclude files the running application needs at runtime.
+# The deployed app reads MySQL config from the database_configurations.json
+# stored in backend/data/. For Reflex Cloud deployment, the encryption key
+# MUST be provided as the APP_CREDENTIAL_ENCRYPTION_KEY environment variable
+# (already supported by credential_encryption.py) and the database config
+# must be injected separately — do NOT rely on local backend/data/ files
+# in a cloud deployment.
+#
+# =============================================================================
+
+# --- Python virtual environment (large; rebuilt on the cloud host) ---
+.venv/
+venv/
+
+# --- React/Node build artifacts (rebuilt from source by `reflex build`) ---
+.web/
+
+# --- Python bytecode cache ---
+__pycache__/
+*.pyc
+*.pyo
+
+# --- Git version control ---
+.git/
+.gitignore
+
+# --- Development and test infrastructure ---
+tests/
+pytest.ini
+requirements-dev.txt
+.agents/
+scratch/
+
+# --- Reflex state pickle files (ephemeral; regenerated at startup) ---
+.states/
+
+# --- Uploaded runtime files (should be re-uploaded via the app UI) ---
+uploaded_files/
+
+# --- Development logs and temporary artifacts ---
+*.log
+reflex.log
+*.backup
+
+# --- Sensitive local secrets and credentials ---
+# The encryption key MUST be provided as an environment variable in production:
+#   APP_CREDENTIAL_ENCRYPTION_KEY=<your-base64-fernet-key>
+# Do NOT deploy the local key file; it is machine-specific.
+backend/.credential_encryption.key
+
+# --- Local CA certificate bundle (mount via volume or env on cloud) ---
+backend/data/db_ca_certs/
+
+# --- Local database configuration (sensitive; contains encrypted credentials) ---
+# In Reflex Cloud, do NOT commit or deploy these local config files.
+# Instead, inject MySQL credentials via environment variables or a secrets manager
+# and implement a cloud-compatible config loader.
+#
+# CURRENT STATUS: The application reads backend/data/database_configurations.json
+# at startup. For LOCAL development, keep this file. For Reflex Cloud deployment,
+# a configuration migration is required BEFORE deploying (not yet implemented —
+# see deployment notes below).
+#
+# Uncomment the lines below ONLY after implementing cloud config injection:
+# backend/data/database_configurations.json
+# backend/data/master_admin.json
+# backend/data/group_admins.json
+
+# --- Reflex lock directory (platform-specific; rebuilt on deploy) ---
+# reflex.lock/   <-- DO NOT exclude; Reflex Cloud needs this for reproducible builds
+
+# --- IDE and editor artifacts ---
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# --- OS artifacts ---
+.DS_Store
+Thumbs.db
+
+# =============================================================================
+# DEPLOYMENT NOTES (READ BEFORE FIRST CLOUD DEPLOY)
+# =============================================================================
+#
+# 1. ENCRYPTION KEY (REQUIRED):
+#    Set the environment variable in Reflex Cloud dashboard:
+#      APP_CREDENTIAL_ENCRYPTION_KEY = <your-fernet-key>
+#    Retrieve your current key from: backend/.credential_encryption.key
+#    credential_encryption.py already supports this env var — no code change needed.
+#
+# 2. MYSQL CONFIGURATION (REQUIRES WORK BEFORE DEPLOY):
+#    The app currently reads database_configurations.json at runtime.
+#    This file contains the host, port, database name, ssl_mode, and
+#    Fernet-encrypted username+password.
+#    Options for cloud:
+#      a) Upload a sanitized database_configurations.json via Reflex Cloud volume mount
+#      b) Implement env-var-based config loader in mysql_json_store.py (preferred)
+#    DO NOT deploy without resolving this — the app will fail to connect to MySQL.
+#
+# 3. WHAT IS SAFE TO DEPLOY NOW (local/staging):
+#    - All application source code (ai_hybrid_evaluator/, backend/)
+#    - rxconfig.py, requirements.txt, reflex.lock/
+#    - assets/ (favicon.ico, tvs_logo.png)
+#    - scripts/ (operational tools, not web-served)
+# =============================================================================

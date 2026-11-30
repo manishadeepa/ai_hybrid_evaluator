@@ -141,7 +141,7 @@ class TestTypeTests(unittest.TestCase):
         self.assertNotIn("test_type", self.tests.get_test(test["test_id"]))
 
     def test_actual_templates(self):
-        root = Path(__file__).parent / "uploaded_files"
+        root = Path(__file__).resolve().parents[1] / "uploaded_files"
         for name, kind in (("Question sheet.xlsx", "subjective"), ("HoQ_Objective_Questions.xlsx", "objective")):
             with self.subTest(name=name):
                 parsed = self.papers.validate_workbook((root / name).read_bytes(), "arbitrary.xlsx", kind)

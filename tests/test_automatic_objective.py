@@ -21,7 +21,7 @@ from backend.services.evaluation_result_service import EvaluationResultService
 from backend.services.question_type_schema import selected_option
 from backend.services.manual_evaluation_service import ManualEvaluationService
 
-ROOT = Path(__file__).parent
+ROOT = Path(__file__).resolve().parents[1]
 ENGINE = 'backend.services.ai_evaluation_service.'
 
 def workbook(kind='objective', questions=None):

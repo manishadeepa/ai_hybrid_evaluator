@@ -37,7 +37,7 @@ class AwaitableValue:
         return resolve().__await__()
 
 def state_summary(**changes):
-    source=Path(__file__).parent/'ai_hybrid_evaluator/state/facilitator_state.py'
+    source=Path(__file__).resolve().parents[1] / 'ai_hybrid_evaluator/state/facilitator_state.py'
     cls=next(n for n in ast.parse(source.read_text(encoding='utf-8-sig')).body if isinstance(n,ast.ClassDef) and n.name=='FacilitatorState')
     node=next(n for n in cls.body if isinstance(n,ast.AsyncFunctionDef) and n.name=='evaluation_status_summary')
     node.decorator_list=[]

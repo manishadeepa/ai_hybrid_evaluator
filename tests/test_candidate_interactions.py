@@ -190,7 +190,7 @@ class BrowserBridgeTests(unittest.TestCase):
         import subprocess
         node=shutil.which("node")
         if not node: self.skipTest("Node is required for the browser bridge test")
-        path=Path(__file__).parent/'ai_hybrid_evaluator/pages/candidate/candidate_test.py'
+        path=Path(__file__).resolve().parents[1] / 'ai_hybrid_evaluator/pages/candidate/candidate_test.py'
         tree=ast.parse(path.read_text(encoding='utf-8'))
         script=next(n.value for n in ast.walk(tree) if isinstance(n,ast.Constant) and isinstance(n.value,str) and '__candidate_fs_handler' in n.value)
         harness = r"""

@@ -1,5 +1,5 @@
 # ============================================================
-# AI Hybrid Evaluator — Full Requirements
+# AI Hybrid Evaluator — Production Requirements
 # Install: pip install -r requirements.txt
 # ============================================================
 
@@ -32,11 +32,9 @@ httpx>=0.27.0
 # ── Security & Credential Encryption ────────────────────────
 cryptography>=42.0.0
 
-# ── Async & Networking Utilities ─────────────────────────────
+# ── Async & Framework Runtime Support ─────────────────────────
 anyio>=4.0.0
+# Required by Reflex 0.9.11 distribution for multi-worker production state synchronization
 redis>=6.4.0
+# Required by Reflex 0.9.11 on Windows (sys_platform == 'win32') for process and reload management
 psutil>=6.0.0
-python-dotenv>=1.0.0
-
-# ── Testing ───────────────────────────────────────────────────
-pytest>=8.0.0

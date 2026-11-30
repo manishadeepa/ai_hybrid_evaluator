@@ -38,7 +38,7 @@ def test_view_only_notice_supports_keyboard_without_editing():
     assert "View mode only" in str(state.show_locked_test_view_mode())
 
 def test_mutation_controls_have_locked_presentation_and_views_remain_enabled():
-    path=Path(__file__).parent/'ai_hybrid_evaluator/pages/facilitator/assessment_workspace.py'
+    path=Path(__file__).resolve().parents[1] / 'ai_hybrid_evaluator/pages/facilitator/assessment_workspace.py'
     tree=ast.parse(path.read_text(encoding='utf-8-sig'))
     wrappers=[node for node in ast.walk(tree) if isinstance(node,ast.Call) and ast.unparse(node.func)=='locked_control']
     assert len(wrappers)>=35

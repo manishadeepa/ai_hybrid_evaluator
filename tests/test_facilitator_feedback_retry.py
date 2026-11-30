@@ -6,7 +6,7 @@ import pytest
 
 def handler(name,service):
     staged=Path(__file__).with_name('facilitator_feedback_retry.fixed.py')
-    path=staged if staged.exists() else Path(__file__).parent/'ai_hybrid_evaluator/state/facilitator_state.py'
+    path=staged if staged.exists() else Path(__file__).resolve().parents[1] / 'ai_hybrid_evaluator/state/facilitator_state.py'
     tree=ast.parse(path.read_text(encoding='utf-8'))
     cls=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='FacilitatorState')
     node=next(n for n in cls.body if isinstance(n,ast.AsyncFunctionDef) and n.name==name)

@@ -13,7 +13,7 @@ from ai_hybrid_evaluator.state.admin_authorization import (
 from ai_hybrid_evaluator.state.auth_state import AuthState
 
 
-ROOT = Path(__file__).parent
+ROOT = Path(__file__).resolve().parents[1]
 ADMIN_ROLES = {"Master Admin", "Group Admin"}
 
 

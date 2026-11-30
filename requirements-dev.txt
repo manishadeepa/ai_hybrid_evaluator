@@ -1,0 +1,10 @@
+# ============================================================
+# AI Hybrid Evaluator — Development & Testing Dependencies
+# Install: pip install -r requirements-dev.txt
+# ============================================================
+
+-r requirements.txt
+
+# ── Testing Framework & Environment ─────────────────────────
+pytest>=8.0.0
+python-dotenv>=1.0.0

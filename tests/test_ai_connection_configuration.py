@@ -1,10 +1,7 @@
-import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
-
-from cryptography.fernet import Fernet
 
 from backend.repositories.ai_connection_repository import AIConnectionRepository
 from backend.services.ai_connection_service import (
@@ -19,9 +16,7 @@ class AIConnectionConfigurationTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "connections.json"
         self.repository = AIConnectionRepository(self.path)
-        self.key = Fernet.generate_key()
         self.api_key = "admin-settings-secret"
-        encrypted = Fernet(self.key).encrypt(self.api_key.encode()).decode("ascii")
         self.repository.save_and_activate(
             {
                 "connection_id": "saved-connection",
@@ -31,21 +26,12 @@ class AIConnectionConfigurationTests(unittest.TestCase):
                 "model": "saved-deployment",
                 "api_version": "2024-12-01-preview",
                 "cert_path": "",
-                "api_key_encrypted": encrypted,
+                "api_key": self.api_key,
                 "key_configured": True,
                 "status": "success",
                 "active": True,
             }
         )
-        self.environment = patch.dict(
-            os.environ,
-            {
-                "APP_CREDENTIAL_ENCRYPTION_KEY": self.key.decode("ascii"),
-                "OPENAI_API_KEY": "environment-must-not-be-used",
-            },
-        )
-        self.environment.start()
-        self.addCleanup(self.environment.stop)
         self.service = AIConnectionService(self.repository)
 
     def test_client_uses_saved_admin_settings_and_keeps_secret_private(self):
@@ -95,7 +81,8 @@ class AIConnectionConfigurationTests(unittest.TestCase):
 
     def test_invalid_saved_credentials_use_safe_actionable_error(self):
         record = self.repository.get_active()
-        record["api_key_encrypted"] = "invalid-ciphertext"
+        # Remove api_key so the service cannot resolve an active key.
+        record.pop("api_key", None)
         self.repository.save_and_activate(record)
         with self.assertRaisesRegex(ValueError, AI_EVALUATION_NOT_CONFIGURED) as raised:
             self.service.validate_active_configuration()

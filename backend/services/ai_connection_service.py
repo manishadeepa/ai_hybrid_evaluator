@@ -9,7 +9,6 @@ from openai import AzureOpenAI, OpenAI
 from backend.repositories.ai_connection_repository import (
     AIConnectionRepository,
 )
-from backend.services.credential_encryption import get_credential_cipher
 
 
 AI_EVALUATION_NOT_CONFIGURED = (
@@ -23,14 +22,6 @@ class AIConnectionService:
             repository
             or AIConnectionRepository()
         )
-
-    def _cipher(self):
-        try:
-            return get_credential_cipher()
-        except ValueError as exc:
-            raise ValueError(
-                "Credential encryption is not configured."
-            ) from exc
 
     @staticmethod
     def _normalize(form):
@@ -156,15 +147,10 @@ class AIConnectionService:
 
         resolved = dict(form)
         if not str(resolved.get("api_key", "")).strip():
-            encrypted_key = existing.get("api_key_encrypted", "")
-            if not encrypted_key:
+            saved_key = str(existing.get("api_key", "")).strip()
+            if not saved_key:
                 raise ValueError("The saved connection has no API key. Enter a new API key.")
-            try:
-                resolved["api_key"] = (
-                    self._cipher().decrypt(encrypted_key.encode("ascii")).decode("utf-8")
-                )
-            except Exception as exc:
-                raise ValueError("The saved API key could not be decrypted. Enter a replacement key.") from exc
+            resolved["api_key"] = saved_key
 
         return resolved, existing
 
@@ -212,14 +198,6 @@ class AIConnectionService:
         # Always test immediately before saving.
         self.test_connection(resolved_form)
 
-        encrypted_key = (
-            self._cipher()
-            .encrypt(
-                config["api_key"].encode("utf-8")
-            )
-            .decode("ascii")
-        )
-
         record = {
             "connection_id": existing["connection_id"] if existing else str(uuid.uuid4()),
             "name": config["name"],
@@ -228,7 +206,7 @@ class AIConnectionService:
             "model": config["model"],
             "api_version": config["api_version"],
             "cert_path": config["cert_path"],
-            "api_key_encrypted": encrypted_key,
+            "api_key": config["api_key"],
             "key_configured": True,
             "last_tested_at": (
                 datetime.now(timezone.utc)
@@ -263,7 +241,7 @@ class AIConnectionService:
             )
         } | {
             "key_configured": bool(
-                record.get("api_key_encrypted")
+                record.get("api_key") or record.get("api_key_encrypted")
             )
         }
 
@@ -273,11 +251,9 @@ class AIConnectionService:
         if not record:
             raise ValueError(AI_EVALUATION_NOT_CONFIGURED)
 
-        encrypted_key = record.get(
-            "api_key_encrypted"
-        )
+        api_key = str(record.get("api_key", "")).strip()
 
-        if not encrypted_key:
+        if not api_key:
             raise ValueError(AI_EVALUATION_NOT_CONFIGURED)
 
         try:
@@ -287,9 +263,7 @@ class AIConnectionService:
                 "model": str(record.get("model", "")).strip(),
                 "api_version": record.get("api_version", ""),
                 "cert_path": record.get("cert_path", ""),
-                "api_key": self._cipher().decrypt(
-                    encrypted_key.encode("ascii")
-                ).decode("utf-8"),
+                "api_key": api_key,
             }
         except Exception:
             raise ValueError(AI_EVALUATION_NOT_CONFIGURED) from None

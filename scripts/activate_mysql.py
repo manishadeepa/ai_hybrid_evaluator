@@ -1,3 +1,9 @@
+import sys
+from pathlib import Path
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
 import getpass
 import json
 import os
@@ -7,7 +13,7 @@ from datetime import datetime, timezone
 import pymysql
 
 from backend.data_paths import DEFAULT_DATA_DIR
-from backend.services.credential_encryption import get_credential_cipher
+from backend.database.mysql_json_store import invalidate_mysql_store_cache
 
 config_file = DEFAULT_DATA_DIR / "database_configurations.json"
 
@@ -35,16 +41,6 @@ try:
 finally:
     connection.close()
 
-# Encrypt credentials using this laptop's encryption key.
-cipher = get_credential_cipher()
-
-encrypted_credentials = cipher.encrypt(
-    json.dumps({
-        "username": username,
-        "password": password,
-    }).encode("utf-8")
-).decode("ascii")
-
 # Read existing local configuration.
 records = json.loads(config_file.read_text(encoding="utf-8-sig"))
 
@@ -55,6 +51,7 @@ if len(records) != 1 or records[0].get("profile_type") != "mysql":
     raise ValueError("Unexpected configuration profiles. No changes made.")
 
 # Replace only the local MySQL connection settings.
+records[0].pop("credentials_encrypted", None)
 records[0].update({
     "configuration": {
         "host": host,
@@ -62,7 +59,10 @@ records[0].update({
         "database": database,
         "ssl_mode": "REQUIRED",
     },
-    "credentials_encrypted": encrypted_credentials,
+    "credentials": {
+        "username": username,
+        "password": password,
+    },
     "active": True,
     "status": "success",
     "tested_at": datetime.now(timezone.utc).isoformat(),
@@ -85,6 +85,7 @@ try:
         os.fsync(temporary.fileno())
 
     os.replace(temporary_path, config_file)
+    invalidate_mysql_store_cache()
 finally:
     if temporary_path and os.path.exists(temporary_path):
         os.unlink(temporary_path)

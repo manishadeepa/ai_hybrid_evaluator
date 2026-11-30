@@ -5,7 +5,6 @@ import json
 import threading
 from pathlib import Path
 
-from cryptography.fernet import InvalidToken
 from sqlalchemy import Column, DateTime, JSON, MetaData, String, Table, func, insert, select, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.engine import Engine, URL
@@ -14,13 +13,14 @@ from sqlalchemy import create_engine, text
 
 from backend.database.mysql_unit_of_work import document_connection
 from backend.data_paths import DEFAULT_DATA_DIR
-from backend.services.credential_encryption import get_credential_cipher
 
 
 CONFIGURATION_FILE = DEFAULT_DATA_DIR / "database_configurations.json"
 _ENGINE_LOCK = threading.RLock()
 _ENGINES: dict[str, Engine] = {}
 _SCHEMA_READY: set[str] = set()
+_STORE_CACHE_LOCK = threading.RLock()
+_STORE_CACHE: dict[str, object] = {"key": None, "store": None}
 _METADATA = MetaData()
 _DOCUMENTS = Table(
     "application_json_documents",
@@ -60,17 +60,16 @@ def _active_mysql_configuration() -> dict | None:
         return None
 
     configuration = profile.get("configuration")
-    encrypted = profile.get("credentials_encrypted")
-    if not isinstance(configuration, dict) or not isinstance(encrypted, str) or not encrypted:
+    credentials = profile.get("credentials")
+    if not isinstance(configuration, dict):
         raise ValueError("The active MySQL configuration is incomplete.")
-    try:
-        credentials = json.loads(
-            get_credential_cipher().decrypt(encrypted.encode("ascii")).decode("utf-8")
-        )
-    except (InvalidToken, UnicodeError, json.JSONDecodeError, ValueError) as exc:
-        raise ValueError("The active MySQL credentials could not be decrypted.") from exc
     if not isinstance(credentials, dict):
-        raise ValueError("The active MySQL credentials are invalid.")
+        if profile.get("credentials_encrypted"):
+            raise ValueError(
+                "The active MySQL credentials use legacy encryption and must be re-saved "
+                "using scripts/activate_mysql.py or Admin Settings."
+            )
+        raise ValueError("The active MySQL configuration is incomplete.")
 
     required = ("host", "port", "database", "ssl_mode")
     if any(not configuration.get(key) for key in required):
@@ -124,9 +123,34 @@ def _engine_for(configuration: dict) -> Engine:
         return engine
 
 
+def invalidate_mysql_store_cache() -> None:
+    """Clear the cached active MySQL store so the next lookup reloads configuration."""
+    with _STORE_CACHE_LOCK:
+        _STORE_CACHE["key"] = None
+        _STORE_CACHE["store"] = None
+
+
+def _configuration_cache_key():
+    path = Path(CONFIGURATION_FILE)
+    try:
+        stat = path.stat()
+        return (str(path), stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return (str(path), None, None)
+
+
 def active_mysql_store() -> "MySQLJSONStore | None":
+    cache_key = _configuration_cache_key()
+    with _STORE_CACHE_LOCK:
+        if _STORE_CACHE["key"] == cache_key:
+            return _STORE_CACHE["store"]
     configuration = _active_mysql_configuration()
-    return MySQLJSONStore(configuration) if configuration else None
+    store = MySQLJSONStore(configuration) if configuration else None
+    with _STORE_CACHE_LOCK:
+        if _configuration_cache_key() == cache_key:
+            _STORE_CACHE["key"] = cache_key
+            _STORE_CACHE["store"] = store
+    return store
 
 
 class MySQLJSONStore:

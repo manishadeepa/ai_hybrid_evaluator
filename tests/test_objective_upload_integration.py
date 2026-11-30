@@ -14,7 +14,7 @@ from backend.services.question_paper_service import QuestionPaperService, Questi
 from backend.services.question_type_schema import objective_question
 from test_question_paper_management import module, rx, AdminState
 
-ACTUAL = Path(__file__).parent/'uploaded_files'/'HoQ_Objective_Questions.xlsx'
+ACTUAL = Path(__file__).resolve().parents[1] / 'uploaded_files'/'HoQ_Objective_Questions.xlsx'
 
 
 def objective_workbook(question=None, answer='A) Option A'):

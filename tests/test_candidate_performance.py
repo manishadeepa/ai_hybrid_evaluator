@@ -146,7 +146,8 @@ class CandidatePerformanceTests(unittest.IsolatedAsyncioTestCase):
             async def __aenter__(self): return self
             async def __aexit__(self, *args): return False
         timer=TimerState(timer_session_id=1,is_test_submitted=False,is_time_expired=False,
-            total_time_seconds=3,time_display='',handle_time_expired=AsyncMock())
+            total_time_seconds=3,time_display='',handle_time_expired=AsyncMock(),
+            low_time_warning_shown=False,show_low_time_warning=False)
         with patch.object(fixtures.module.asyncio, 'sleep', new=AsyncMock()) as sleep:
             await fixtures.module.CandidateState.run_timer.fn(timer)
         self.assertEqual(timer.total_time_seconds,0)
@@ -159,7 +160,7 @@ class CandidatePerformanceTests(unittest.IsolatedAsyncioTestCase):
 class CandidateBrowserPerformanceTests(unittest.TestCase):
     @staticmethod
     def script():
-        path=Path(__file__).parent/'ai_hybrid_evaluator/pages/candidate/candidate_test.py'
+        path=Path(__file__).resolve().parents[1] / 'ai_hybrid_evaluator/pages/candidate/candidate_test.py'
         tree=ast.parse(path.read_text(encoding='utf-8'))
         return next(n.value for n in ast.walk(tree) if isinstance(n,ast.Constant) and isinstance(n.value,str) and '__candidate_fs_handler' in n.value)
 

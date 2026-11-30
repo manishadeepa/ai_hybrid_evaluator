@@ -14,7 +14,6 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from cryptography import x509
-from cryptography.fernet import InvalidToken
 from sqlalchemy import URL, create_engine, text
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -22,8 +21,8 @@ from backend.repositories.json_repository import JSONRepository
 from backend.database.mysql_json_store import (
     MySQLJSONStore,
     active_mysql_store,
+    invalidate_mysql_store_cache,
 )
-from backend.services.credential_encryption import get_credential_cipher
 from backend.data_paths import (
     DEFAULT_DATA_DIR,
     STABLE_DATA_DIRECTORIES,
@@ -79,29 +78,21 @@ class DatabaseConfigurationService:
             )
         return f"Active JSON data folder: {get_active_data_dir()}"
 
-    def _cipher(self):
-        try:
-            return get_credential_cipher()
-        except ValueError as exc:
-            raise ValueError("Credential encryption is not configured.") from exc
-
     def _credentials(self, profile_type):
         row = next(
             (item for item in self._records() if item["profile_type"] == profile_type),
             None,
         )
-        if not row or not row.get("credentials_encrypted"):
+        if not row:
             return {}
-        try:
-            raw = self._cipher().decrypt(
-                row["credentials_encrypted"].encode("ascii")
-            )
-            credentials = json.loads(raw.decode("utf-8"))
-        except (InvalidToken, UnicodeError, json.JSONDecodeError, KeyError) as exc:
-            raise ValueError("Saved credentials could not be decrypted.") from exc
+        credentials = row.get("credentials")
+        if credentials is None:
+            if row.get("credentials_encrypted"):
+                raise ValueError("Saved credentials use legacy encryption and must be re-saved.")
+            return {}
         if not isinstance(credentials, dict):
             raise ValueError("Saved credentials are invalid.")
-        return credentials
+        return dict(credentials)
 
     def get_profile(self, profile_type):
         if profile_type not in self.PROFILE_TYPES:
@@ -128,7 +119,7 @@ class DatabaseConfigurationService:
                if key in ({"host", "port", "database", "ssl_mode"} if profile_type == "mysql" else
                           {"service_name", "base_url", "api_version", "auth_type", "ca_certificate_path"})},
             "profile_type": profile_type,
-            "credentials_configured": bool(row.get("credentials_encrypted")),
+            "credentials_configured": bool(row.get("credentials") or row.get("credentials_encrypted")),
             "tested_at": row.get("tested_at", ""),
             "active": bool(row.get("active")),
             "status": row.get("status", "pending"),
@@ -456,16 +447,10 @@ class DatabaseConfigurationService:
         else:
             raise ValueError("Unknown database profile type.")
 
-        encrypted_credentials = ""
-        if credentials:
-            encrypted_credentials = self._cipher().encrypt(
-                json.dumps(credentials, ensure_ascii=False).encode("utf-8")
-            ).decode("ascii")
-
         record = {
             "profile_type": profile_type,
             "configuration": configuration,
-            "credentials_encrypted": encrypted_credentials,
+            "credentials": dict(credentials) if credentials else {},
             "tested_at": datetime.now(timezone.utc).isoformat(),
             "active": profile_type == "mysql",
             "status": "success" if profile_type == "mysql" else "pending",
@@ -494,6 +479,7 @@ class DatabaseConfigurationService:
                 ]
             updated.append(record)
             JSONRepository(self.config_path).save_all(updated)
+            invalidate_mysql_store_cache()
         return self.get_profile(profile_type)
 
     @staticmethod
@@ -605,6 +591,7 @@ class DatabaseConfigurationService:
                 for row in rows
             ]
             JSONRepository(self.config_path).save_all(updated)
+            invalidate_mysql_store_cache()
         except (OSError, ValueError) as exc:
             try:
                 save_active_data_dir(source)

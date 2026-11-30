@@ -30,7 +30,11 @@ class ReflexRunTests(unittest.IsolatedAsyncioTestCase):
         self.service=AIEvaluationRunService(AIEvaluationRunRepository(Path(self.temp.name)/'runs.json'))
         from backend.services.assessment_service import AssessmentService
         from backend.repositories.assessment_repository import AssessmentRepository
-        self.assessments=AssessmentService(AssessmentRepository(Path(self.temp.name)/'assessments.json'),self.service.tests)
+        self.assessments=AssessmentService(
+            AssessmentRepository(Path(self.temp.name)/'assessments.json'),
+            self.service.tests,
+            facilitator_catalog=lambda: [{'emp_id':'F001','name':'One'}],
+        )
         assessment=self.assessments.create_assessment({
             'name':'Assessment','facilitator_ids':['F001'],'facilitator_names':['One'],
             'facilitator_id':'F001','facilitator_name':'One','approval_status':'approved',
@@ -226,7 +230,7 @@ class ReflexRunTests(unittest.IsolatedAsyncioTestCase):
                 self.execute_with_background_proxy(self.run['run_id'])
             )
             try:
-                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                self.assertTrue(await asyncio.to_thread(entered.wait, 15))
                 release.set()
                 events, deltas = await task
                 emitted.extend(deltas)

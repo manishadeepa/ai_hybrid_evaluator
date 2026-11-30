@@ -227,7 +227,7 @@ class QuestionPaperTests(unittest.TestCase):
         self.assertFalse(self.papers.upload_dir.exists())
 
     def test_actual_workbook_and_unchanged_ai_normalization(self):
-        actual = Path(__file__).parent / "uploaded_files" / "Question sheet.xlsx"
+        actual = Path(__file__).resolve().parents[1] / "uploaded_files" / "Question sheet.xlsx"
         if not actual.exists(): self.skipTest("Existing workbook unavailable")
         parsed = self.papers.validate_workbook(actual.read_bytes(), actual.name)
         self.assertEqual(parsed["question_count"], 14)
