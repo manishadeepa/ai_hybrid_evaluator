@@ -614,9 +614,12 @@ class FacilitatorState(rx.State):
             matches = (assessment.get("assessment_id") == self.selected_assessment_id
                        if self.selected_assessment_id else assessment["name"] == self.selected_assessment_name)
             if matches and assessment.get("assessment_id"):
-                self.selected_assessment_index = index
-                self.selected_assessment_id = assessment["assessment_id"]
-                self.selected_assessment_name = assessment["name"]
+                if getattr(self, "selected_assessment_index", None) != index:
+                    self.selected_assessment_index = index
+                if getattr(self, "selected_assessment_id", None) != assessment["assessment_id"]:
+                    self.selected_assessment_id = assessment["assessment_id"]
+                if getattr(self, "selected_assessment_name", None) != assessment["name"]:
+                    self.selected_assessment_name = assessment["name"]
                 return dict(assessment)
         raise ValueError("Open an assessment assigned to you before creating a test.")
 
@@ -3199,9 +3202,12 @@ class FacilitatorState(rx.State):
 
     async def open_assessment_by_id(self, assessment_id: str):
         """Open only a persisted assessment assigned to the signed-in facilitator."""
-        self.expanded_assessment = assessment_id
-        self.selected_assessment_id = assessment_id
-        self.selected_assessment_name = ""
+        if self.expanded_assessment != assessment_id:
+            self.expanded_assessment = assessment_id
+        already_open = self.selected_assessment_id == assessment_id and bool(self.selected_assessment_name)
+        if not already_open:
+            self.selected_assessment_id = assessment_id
+            self.selected_assessment_name = ""
         if not getattr(self, "persisted_test_records_loaded", False):
             error = await self.load_persisted_assessment_workspace()
             if error:
@@ -3215,19 +3221,27 @@ class FacilitatorState(rx.State):
         admin_state = await self.get_state(AdminState)
         final_test = assessment.get("final_test", "")
         tests = list(assessment.get("tests", [])) + ([final_test] if final_test else [])
-        self.selected_assessment_final_test = final_test
-        self.selected_test_name = tests[0] if tests else ""
-        self.selected_evaluation_test = self.selected_test_name
-        self.selected_test_id = self._resolve_selected_test_id(self.selected_test_name, admin_state.assessments) if tests else ""
-        self._current_assessment_candidates = [
-            {"name": c["name"], "emp_id": c["emp_id"]} for c in admin_state.candidates
-            if c["emp_id"] in assessment.get("assigned_candidates", [])]
-        await self.sync_assessment_weightage(assessment["name"])
-        self.active_workspace_tab = "tests"
+        if self.selected_assessment_final_test != final_test:
+            self.selected_assessment_final_test = final_test
+        target_test = self.selected_test_name if (already_open and self.selected_test_name in tests) else (tests[0] if tests else "")
+        if self.selected_test_name != target_test:
+            self.selected_test_name = target_test
+        if self.selected_evaluation_test != target_test:
+            self.selected_evaluation_test = target_test
+        target_test_id = self._resolve_selected_test_id(target_test, admin_state.assessments) if tests else ""
+        if self.selected_test_id != target_test_id:
+            self.selected_test_id = target_test_id
+        if not already_open:
+            self._current_assessment_candidates = [
+                {"name": c["name"], "emp_id": c["emp_id"]} for c in admin_state.candidates
+                if c["emp_id"] in assessment.get("assigned_candidates", [])]
+            await self.sync_assessment_weightage(assessment["name"])
+        if self.active_workspace_tab != "tests":
+            self.active_workspace_tab = "tests"
         router_url = getattr(getattr(self, "router", None), "url", None)
         current_path = getattr(router_url, "path", "") if router_url is not None else ""
         if current_path == "/facilitator/assessment":
-            return FacilitatorState.refresh_workspace_snapshot()
+            return None if already_open else FacilitatorState.refresh_workspace_snapshot()
         return rx.redirect("/facilitator/assessment")
 
     async def toggle_assessment_expand(self, assessment_identifier: str):
@@ -3249,6 +3263,13 @@ class FacilitatorState(rx.State):
             return
 
         self.expanded_assessment = target_id or target_name
+        router_url = getattr(getattr(self, "router", None), "url", None)
+        current_path = getattr(router_url, "path", "") if router_url is not None else ""
+        if current_path == "/facilitator/assessment" and (
+            (target_id and self.selected_assessment_id == target_id)
+            or (target_name and self.selected_assessment_name == target_name)
+        ):
+            return
         if target_id:
             return await self.open_assessment_by_id(target_id)
         return await self.open_assessment_by_name(target_name)
