@@ -1,8 +1,10 @@
 """MySQL persistence adapter that preserves the JSON repository interface."""
 
+from copy import deepcopy
 import hashlib
 import json
 import threading
+import time
 from pathlib import Path
 
 from sqlalchemy import Column, DateTime, JSON, MetaData, String, Table, func, insert, select, update
@@ -11,7 +13,7 @@ from sqlalchemy.engine import Engine, URL
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy import create_engine, text
 
-from backend.database.mysql_unit_of_work import document_connection
+from backend.database.mysql_unit_of_work import document_connection, in_write_unit_of_work
 from backend.data_paths import CONFIG_DIR
 
 
@@ -160,6 +162,38 @@ class MySQLJSONStore:
         self._fingerprint = (
             _engine_fingerprint(self.configuration) if engine is None else None
         )
+        self._doc_cache_lock = threading.Lock()
+        self._doc_cache: dict[str, tuple[float, object]] = {}
+
+    _DOC_CACHE_TTL_SECONDS = 2.0
+    _DOC_CACHE_MISSING = object()
+
+    def _cache_get(self, document_key: str):
+        if self.engine.dialect.name != "mysql" or in_write_unit_of_work():
+            return None
+        with self._doc_cache_lock:
+            entry = self._doc_cache.get(document_key)
+            if entry is None:
+                return None
+            ts, value = entry
+            if time.monotonic() - ts > self._DOC_CACHE_TTL_SECONDS:
+                self._doc_cache.pop(document_key, None)
+                return None
+            return value
+
+    def _cache_set(self, document_key: str, value) -> None:
+        if self.engine.dialect.name != "mysql" or in_write_unit_of_work():
+            return
+        stored = self._DOC_CACHE_MISSING if value is self._DOC_CACHE_MISSING else deepcopy(value)
+        with self._doc_cache_lock:
+            self._doc_cache[document_key] = (time.monotonic(), stored)
+
+    def _cache_invalidate(self, document_key: str | None = None) -> None:
+        with self._doc_cache_lock:
+            if document_key is None:
+                self._doc_cache.clear()
+            else:
+                self._doc_cache.pop(document_key, None)
 
     @staticmethod
     def document_id(document_key: str) -> str:
@@ -186,6 +220,11 @@ class MySQLJSONStore:
             ) from None
 
     def get_document(self, document_key: str, default=None):
+        cached = self._cache_get(document_key)
+        if cached is self._DOC_CACHE_MISSING:
+            return default
+        if cached is not None:
+            return deepcopy(cached)
         if self.engine.dialect.name != "mysql":
             self.ensure_schema()
         statement = select(_DOCUMENTS.c.document_id, _DOCUMENTS.c.payload).where(
@@ -199,10 +238,17 @@ class MySQLJSONStore:
                 f"MySQL data could not be read ({type(exc).__name__})."
             ) from None
         if row is None:
+            self._cache_set(document_key, self._DOC_CACHE_MISSING)
             return default
+        self._cache_set(document_key, row.payload)
         return row.payload
 
     def has_document(self, document_key: str) -> bool:
+        cached = self._cache_get(document_key)
+        if cached is self._DOC_CACHE_MISSING:
+            return False
+        if cached is not None:
+            return True
         if self.engine.dialect.name != "mysql":
             self.ensure_schema()
         statement = select(_DOCUMENTS.c.document_id).where(
@@ -210,13 +256,17 @@ class MySQLJSONStore:
         )
         try:
             with document_connection(self) as connection:
-                return connection.execute(statement).scalar_one_or_none() is not None
+                exists = connection.execute(statement).scalar_one_or_none() is not None
         except SQLAlchemyError as exc:
             raise ValueError(
                 f"MySQL data could not be checked ({type(exc).__name__})."
             ) from None
+        if not exists:
+            self._cache_set(document_key, self._DOC_CACHE_MISSING)
+        return exists
 
     def save_document(self, document_key: str, payload) -> None:
+        self._cache_invalidate(document_key)
         try:
             json.dumps(payload, allow_nan=False)
         except (TypeError, ValueError) as exc:
@@ -280,6 +330,7 @@ class MySQLJSONStore:
 
     def import_documents(self, documents: list[tuple[str, object]]) -> None:
         """Import without replacing non-empty target data."""
+        self._cache_invalidate()
         if self.engine.dialect.name != "mysql":
             self.ensure_schema()
         try:

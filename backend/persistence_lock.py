@@ -73,6 +73,16 @@ class PersistenceLock:
         return self.for_store(None)
 
     def __enter__(self):
+        depth = getattr(self._local, "depth", 0)
+        if depth == 0 and not hasattr(self._local, "override_store"):
+            from backend.database.mysql_unit_of_work import in_read_scope, in_write_unit_of_work
+            if in_read_scope() and not in_write_unit_of_work():
+                self._local.read_scope_depth = getattr(self._local, "read_scope_depth", 0) + 1
+                return self
+        elif getattr(self._local, "read_scope_depth", 0) > 0:
+            self._local.read_scope_depth += 1
+            return self
+
         self._thread_lock.acquire()
         depth = getattr(self._local, "depth", 0)
         try:
@@ -102,6 +112,9 @@ class PersistenceLock:
             raise
 
     def __exit__(self, exc_type, exc_value, traceback):
+        if getattr(self._local, "read_scope_depth", 0) > 0 and getattr(self._local, "depth", 0) == 0:
+            self._local.read_scope_depth -= 1
+            return
         depth = self._local.depth - 1
         try:
             if exc_type is not None:

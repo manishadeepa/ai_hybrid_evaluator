@@ -30,6 +30,14 @@ class _Binding:
     failed: bool = False
 
 
+def in_write_unit_of_work() -> bool:
+    return getattr(_LOCAL, "binding", None) is not None
+
+
+def in_read_scope() -> bool:
+    return getattr(_LOCAL, "read_binding", None) is not None
+
+
 def mark_failed():
     binding = getattr(_LOCAL, "binding", None)
 

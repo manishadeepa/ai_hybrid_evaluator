@@ -309,6 +309,35 @@ def _authoritative_result_display(result: dict) -> dict:
 
 
 
+_INFLIGHT_ASYNC_TASKS: dict[tuple[int, str], asyncio.Task] = {}
+
+
+async def _coalesce_async(instance, key: str, coro_factory):
+    """Share one in-flight coroutine result across concurrent @rx.var callers on the same state."""
+    cache_key = (id(instance), key)
+    task = _INFLIGHT_ASYNC_TASKS.get(cache_key)
+    if task is None or task.done():
+        task = asyncio.ensure_future(coro_factory())
+        _INFLIGHT_ASYNC_TASKS[cache_key] = task
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if _INFLIGHT_ASYNC_TASKS.get(cache_key) is task:
+                _INFLIGHT_ASYNC_TASKS.pop(cache_key, None)
+    return await asyncio.shield(task)
+
+
+def _read_test_records_map(repo) -> dict:
+    """Read test records without acquiring the global MySQL write lock."""
+    from backend.repositories.json_repository import read_json_document
+    rows = read_json_document(repo.file_path, []) if hasattr(repo, "file_path") else repo.get_all()
+    return {
+        row["test_id"]: row
+        for row in (rows or [])
+        if isinstance(row, dict) and row.get("test_id")
+    }
+
+
 def _run_with_mysql_uow(fn):
     """Execute a synchronous DB/repository read callback under a single read-only MySQL scope."""
     from contextlib import nullcontext
@@ -477,7 +506,7 @@ class FacilitatorState(rx.State):
             a["name"]: dict(a.get("question_papers", {})) for a in admin_state.assessments
         }
         self.persisted_test_records = await asyncio.to_thread(
-            lambda: {row["test_id"]: row for row in AssessmentService().tests.repository.get_all()}
+            lambda: _read_test_records_map(AssessmentService().tests.repository)
         )
         self.persisted_test_records_loaded = True
         return FacilitatorState.refresh_workspace_snapshot()
@@ -570,7 +599,7 @@ class FacilitatorState(rx.State):
             w = self._load_saved_weightages()
             p = self._load_saved_pass_percentages()
             c = self._load_saved_completions()
-            t = {row["test_id"]: row for row in AssessmentService().tests.repository.get_all()}
+            t = _read_test_records_map(AssessmentService().tests.repository)
         return w, p, c, t
 
     async def _workspace_assessment(self):
@@ -604,7 +633,12 @@ class FacilitatorState(rx.State):
             self.active_workspace_tab = tab
             if tab == "weightage" and self.selected_assessment_name:
                 await self.sync_assessment_weightage(self.selected_assessment_name)
-        return [rx.redirect("/facilitator/assessment"), FacilitatorState.refresh_workspace_snapshot()]
+        router_url = getattr(getattr(self, "router", None), "url", None)
+        current_path = getattr(router_url, "path", "") if router_url is not None else ""
+        if current_path and current_path != "/facilitator/assessment":
+            return [rx.redirect("/facilitator/assessment"), FacilitatorState.refresh_workspace_snapshot()]
+        if tab in ("evaluation", "results"):
+            return FacilitatorState.refresh_workspace_snapshot()
 
     # â”€â”€ Question Paper uploads (Test-wise) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     # Structure: { assessment_name: { test_name: filename } }
@@ -2365,11 +2399,16 @@ class FacilitatorState(rx.State):
         except (ValueError, TypeError):
             return 0.0
 
-    def set_selected_test(self, test_name: str):
+    async def set_selected_test(self, test_name: str):
         """Select a test to view/upload question paper for in the workspace."""
         self.selected_test_name = test_name
         self.selected_evaluation_test = test_name  # keep Evaluation tab dropdown in sync
-        self.selected_test_id = self._resolve_selected_test_id(test_name)
+        admin_state = await self.get_state(AdminState)
+        test_id = self._resolve_selected_test_id(test_name, admin_state.assessments)
+        if not test_id:
+            assessments = await asyncio.to_thread(AssessmentService().load_assessments)
+            test_id = self._resolve_selected_test_id(test_name, assessments)
+        self.selected_test_id = test_id
         self.is_replacing_qp = False
         saved = _saved_evaluation(self.real_ai_results_per_candidate, self.selected_evaluation_candidate, self.selected_assessment_name, test_name)
         if saved:
@@ -2389,8 +2428,9 @@ class FacilitatorState(rx.State):
             self.real_ai_eval_questions = []
         return FacilitatorState.refresh_workspace_snapshot(False)
 
-    def _resolve_selected_test_id(self, test_name):
-        assessments = AssessmentService().load_assessments()
+    def _resolve_selected_test_id(self, test_name, assessments=None):
+        if assessments is None:
+            assessments = AssessmentService().load_assessments()
         assessment = next(
             (row for row in assessments if row.get("assessment_id") == self.selected_assessment_id),
             None,
@@ -2649,6 +2689,12 @@ class FacilitatorState(rx.State):
     async def my_assessments(self) -> list[AssessmentDetail]:
         """Assessments assigned to this facilitator, each enriched with
         resolved candidate objects (name, emp_id, email) and structured test_items."""
+        coalesce = globals().get("_coalesce_async")
+        if coalesce is not None:
+            return await coalesce(self, "my_assessments", lambda: self._compute_my_assessments())
+        return await self._compute_my_assessments()
+
+    async def _compute_my_assessments(self) -> list[AssessmentDetail]:
         auth_state = await self.get_state(AuthState)
         admin_state = await self.get_state(AdminState)
 
@@ -2659,13 +2705,15 @@ class FacilitatorState(rx.State):
             test_records = self.persisted_test_records
         else:
             from backend.repositories.json_repository import read_json_document
-            test_records = await asyncio.to_thread(
-                lambda: {
+            def _load_test_records():
+                repo = AssessmentService().tests.repository
+                rows = read_json_document(repo.file_path, []) if hasattr(repo, "file_path") else repo.get_all()
+                return {
                     row["test_id"]: row
-                    for row in (read_json_document(AssessmentService().tests.repository.file_path, []) or [])
+                    for row in (rows or [])
                     if isinstance(row, dict) and row.get("test_id")
                 }
-            )
+            test_records = await asyncio.to_thread(_load_test_records)
         cur_fac_name = auth_state.facilitator_name
         if not cur_fac_name and fac_id:
             match = next((f for f in admin_state.facilitators if f["emp_id"].lower() == fac_id.lower()), None)
@@ -2946,6 +2994,12 @@ class FacilitatorState(rx.State):
 
     @rx.var(cache=True)
     async def dashboard_assessments_overview(self) -> list[dict]:
+        coalesce = globals().get("_coalesce_async")
+        if coalesce is not None:
+            return await coalesce(self, "dashboard_assessments_overview", lambda: self._compute_dashboard_assessments_overview())
+        return await self._compute_dashboard_assessments_overview()
+
+    async def _compute_dashboard_assessments_overview(self) -> list[dict]:
         all_mine = await self.my_assessments
         if not all_mine:
             return []
@@ -3148,9 +3202,10 @@ class FacilitatorState(rx.State):
         self.expanded_assessment = assessment_id
         self.selected_assessment_id = assessment_id
         self.selected_assessment_name = ""
-        error = await self.load_persisted_assessment_workspace()
-        if error:
-            return error
+        if not getattr(self, "persisted_test_records_loaded", False):
+            error = await self.load_persisted_assessment_workspace()
+            if error:
+                return error
         try:
             assessment = await self._workspace_assessment()
         except ValueError as exc:
@@ -3163,12 +3218,16 @@ class FacilitatorState(rx.State):
         self.selected_assessment_final_test = final_test
         self.selected_test_name = tests[0] if tests else ""
         self.selected_evaluation_test = self.selected_test_name
-        self.selected_test_id = self._resolve_selected_test_id(self.selected_test_name) if tests else ""
+        self.selected_test_id = self._resolve_selected_test_id(self.selected_test_name, admin_state.assessments) if tests else ""
         self._current_assessment_candidates = [
             {"name": c["name"], "emp_id": c["emp_id"]} for c in admin_state.candidates
             if c["emp_id"] in assessment.get("assigned_candidates", [])]
         await self.sync_assessment_weightage(assessment["name"])
         self.active_workspace_tab = "tests"
+        router_url = getattr(getattr(self, "router", None), "url", None)
+        current_path = getattr(router_url, "path", "") if router_url is not None else ""
+        if current_path == "/facilitator/assessment":
+            return FacilitatorState.refresh_workspace_snapshot()
         return rx.redirect("/facilitator/assessment")
 
     async def toggle_assessment_expand(self, assessment_identifier: str):
@@ -3283,9 +3342,10 @@ class FacilitatorState(rx.State):
         """Resolve sidebar labels once, then navigate using the canonical ID."""
         self.selected_assessment_id = ""
         self.selected_assessment_name = ""
-        error = await self.load_persisted_assessment_workspace()
-        if error:
-            return error
+        if not getattr(self, "persisted_test_records_loaded", False):
+            error = await self.load_persisted_assessment_workspace()
+            if error:
+                return error
         admin_state = await self.get_state(AdminState)
         assessment = next((a for a in admin_state.assessments if a["name"] == assessment_name), None)
         if assessment is None:
