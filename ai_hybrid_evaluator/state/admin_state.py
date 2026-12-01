@@ -318,15 +318,23 @@ class AdminState(rx.State):
         loaded_candidates = []
         hash_only_ids = []
 
+        profile_dept_by_id: dict[str, str] | None = None
+        if any(not str(c.get("department") or "") for c in backend_candidates):
+            try:
+                profiles = JSONRepository(CANDIDATE_PROFILE_FILE).get_all()
+                profile_dept_by_id = {
+                    str(p.get("emp_id", "")).strip().upper(): str(p.get("department") or "")
+                    for p in profiles
+                    if isinstance(p, dict)
+                }
+            except Exception:
+                profile_dept_by_id = {}
+
         for candidate in backend_candidates:
             candidate_id = str(candidate["candidate_id"])
             dept = str(candidate.get("department") or "")
-            if not dept:
-                try:
-                    prof = get_candidate_profile(candidate_id)
-                    dept = str(prof.get("department") or "")
-                except Exception:
-                    dept = ""
+            if not dept and profile_dept_by_id is not None:
+                dept = profile_dept_by_id.get(candidate_id.strip().upper(), "")
 
             loaded_candidates.append({
                 "emp_id": candidate_id,
@@ -395,9 +403,24 @@ class AdminState(rx.State):
         """Load persisted assessments, candidates and facilitators."""
         if not await has_admin_session(self):
             return rx.redirect("/signin")
-        await self.load_persisted_assessments()
-        await self.load_persisted_candidates()
-        await self.load_persisted_facilitators()
+        from contextlib import nullcontext
+        from backend.database.mysql_json_store import active_mysql_store
+        from backend.database.mysql_unit_of_work import mysql_read_scope
+        from backend.repositories.json_repository import repository_read_scope
+
+        def _load():
+            store = active_mysql_store()
+            read_ctx = mysql_read_scope(store) if store is not None else nullcontext()
+            with read_ctx, repository_read_scope():
+                self._load_persisted_assessments()
+                self._load_persisted_candidates()
+                self._load_employee_directory_profiles()
+                self._load_persisted_facilitators()
+
+        try:
+            await asyncio.to_thread(_load)
+        except (ValueError, OSError) as exc:
+            return rx.toast.error(str(exc))
 
     # =========================================================
     # VIEW FACILITATOR PROFILE (dialog)
@@ -453,11 +476,11 @@ class AdminState(rx.State):
         self.show_view_candidate_profile = value
 
     # ---- Computed stats ----
-    @rx.var
+    @rx.var(cache=True)
     def total_facilitators(self) -> int:
         return len(self.facilitators)
 
-    @rx.var
+    @rx.var(cache=True)
     def total_candidates(self) -> int:
         return len(self.candidates)
 
@@ -604,7 +627,15 @@ class AdminState(rx.State):
         ):
             SHARED_FACILITATORS.append(new_f)
 
-        self.set_show_add_facilitator(False)
+        # Close dialog and reset form fields directly (avoids redundant session re-check)
+        self.show_add_facilitator = False
+        self.new_facilitator_empid = ""
+        self.new_facilitator_name = ""
+        self.new_facilitator_email = ""
+        self.new_facilitator_phone = ""
+        self.new_facilitator_password = ""
+        self.new_facilitator_show_password = False
+        self.facilitator_form_error = ""
 
     # =========================================================
     # EDIT FACILITATOR (dialog/form)
@@ -830,7 +861,7 @@ class AdminState(rx.State):
         self.new_candidate_email = ""
         self.candidate_form_error = ""
 
-    @rx.var
+    @rx.var(cache=True)
     def available_directory_employees(self) -> list[dict]:
         """Aggregate employee identities already available in the frontend and state."""
         employees: list[dict] = [dict(emp) for emp in self.workbook_directory_employees]
@@ -906,7 +937,7 @@ class AdminState(rx.State):
 
         return employees
 
-    @rx.var
+    @rx.var(cache=True)
     def filtered_employee_suggestions(self) -> list[dict]:
         query = self.employee_search_query.strip().casefold()
         if not query:
@@ -921,15 +952,15 @@ class AdminState(rx.State):
                 matches.append(emp)
         return matches
 
-    @rx.var
+    @rx.var(cache=True)
     def employee_matches_count(self) -> int:
         return len(self.filtered_employee_suggestions)
 
-    @rx.var
+    @rx.var(cache=True)
     def has_employee_matches(self) -> bool:
         return len(self.filtered_employee_suggestions) > 0
 
-    @rx.var
+    @rx.var(cache=True)
     def show_employee_search_dropdown(self) -> bool:
         return (self.employee_search_query.strip() != "") and (not self.employee_selected)
 
@@ -1275,9 +1306,27 @@ class AdminState(rx.State):
         if not await has_admin_session(self):
             return rx.redirect("/signin")
         try:
-            await self.load_persisted_facilitators()
-            await self.load_persisted_candidates()
-            await self._load_assessment_records(legacy_question_papers)
+            if not hasattr(self, "_load_persisted_facilitators") or "load_persisted_facilitators" in getattr(self, "__dict__", {}):
+                await self.load_persisted_facilitators()
+                await self.load_persisted_candidates()
+                await self._load_assessment_records(legacy_question_papers)
+                return
+            import asyncio
+            from contextlib import nullcontext
+            from backend.database.mysql_json_store import active_mysql_store
+            from backend.database.mysql_unit_of_work import mysql_read_scope
+            from backend.repositories.json_repository import repository_read_scope
+
+            def _load_admin_bundle():
+                store = active_mysql_store()
+                read_ctx = mysql_read_scope(store) if store is not None else nullcontext()
+                with read_ctx, repository_read_scope():
+                    self._load_persisted_facilitators()
+                    self._load_persisted_candidates()
+                    self._load_employee_directory_profiles()
+                    return self._load_persisted_assessments(legacy_question_papers, True)
+
+            await asyncio.to_thread(_load_admin_bundle)
         except (ValueError, OSError) as exc:
             return rx.toast.error(str(exc))
 
@@ -1309,9 +1358,21 @@ class AdminState(rx.State):
         if not await has_facilitator_session(self):
             return rx.redirect("/facilitator/signin")
         try:
-            self._load_persisted_facilitators()
-            self._load_persisted_candidates(include_passwords=False)
-            records = await self._load_assessment_records(legacy_question_papers)
+            from backend.database.mysql_json_store import active_mysql_store
+            from backend.database.mysql_unit_of_work import mysql_read_scope
+
+            def _load_facilitator_bundle():
+                store = active_mysql_store()
+                if store is not None:
+                    with mysql_read_scope(store):
+                        self._load_persisted_facilitators()
+                        self._load_persisted_candidates(include_passwords=False)
+                        return self._load_persisted_assessments(legacy_question_papers, False)
+                self._load_persisted_facilitators()
+                self._load_persisted_candidates(include_passwords=False)
+                return self._load_persisted_assessments(legacy_question_papers, False)
+
+            records = await asyncio.to_thread(_load_facilitator_bundle)
             auth_state = await get_auth_state(self)
             assigned = [
                 record for record in records
@@ -1420,109 +1481,109 @@ class AdminState(rx.State):
     def min_test_date(self) -> str:
         return datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat()
 
-    @rx.var
+    @rx.var(cache=True)
     def total_assessments(self) -> int:
         return len(self.assessments)
 
-    @rx.var
+    @rx.var(cache=True)
     def active_assessments(self) -> int:
         # Keep the KPI in sync with the dashboard donut: facilitator approval
         # determines in-progress status, not the assessment lifecycle label.
         return self.dashboard_assessments_in_progress_count
 
-    @rx.var
+    @rx.var(cache=True)
     def completed_assessments(self) -> int:
         return self.dashboard_assessments_completed_count
 
-    @rx.var
+    @rx.var(cache=True)
     def total_approved_assessments(self) -> int:
         return sum(1 for a in self.assessments if a.get("approval_status", "pending") == "approved")
 
-    @rx.var
+    @rx.var(cache=True)
     def total_pending_assessments(self) -> int:
         return sum(1 for a in self.assessments if a.get("approval_status", "pending") == "pending")
 
-    @rx.var
+    @rx.var(cache=True)
     def total_declined_assessments(self) -> int:
         return sum(1 for a in self.assessments if a.get("approval_status", "pending") == "declined")
 
-    @rx.var
+    @rx.var(cache=True)
     def assessment_in_progress_count(self) -> int:
         return sum(
             1 for a in self.assessments
             if str(a.get("status", "")).strip().lower() in ["in progress", "active"]
         )
 
-    @rx.var
+    @rx.var(cache=True)
     def assessment_pending_count(self) -> int:
         return sum(
             1 for a in self.assessments
             if str(a.get("status", "")).strip().lower() in ["pending", "scheduled", "draft", "awaiting evaluation"]
         )
 
-    @rx.var
+    @rx.var(cache=True)
     def assessment_completed_count(self) -> int:
         return sum(
             1 for a in self.assessments
             if str(a.get("status", "")).strip().lower() in ["completed", "done", "finished"]
         )
 
-    @rx.var
+    @rx.var(cache=True)
     def assessment_total_count(self) -> int:
         return self.assessment_in_progress_count + self.assessment_pending_count + self.assessment_completed_count
 
-    @rx.var
+    @rx.var(cache=True)
     def assessment_in_progress_pct_subtitle(self) -> str:
         count = self.assessment_in_progress_count
         return "assessment" if count == 1 else "assessments"
 
-    @rx.var
+    @rx.var(cache=True)
     def assessment_pending_pct_subtitle(self) -> str:
         count = self.assessment_pending_count
         return "assessment" if count == 1 else "assessments"
 
-    @rx.var
+    @rx.var(cache=True)
     def assessment_completed_pct_subtitle(self) -> str:
         count = self.assessment_completed_count
         return "assessment" if count == 1 else "assessments"
 
-    @rx.var
+    @rx.var(cache=True)
     def dashboard_assessment_status_counts(self) -> dict[str, int]:
         return count_assessments_by_status(self.assessments)
 
-    @rx.var
+    @rx.var(cache=True)
     def dashboard_assessments_in_progress_count(self) -> int:
         return self.dashboard_assessment_status_counts.get("in_progress", 0)
 
-    @rx.var
+    @rx.var(cache=True)
     def dashboard_assessments_pending_count(self) -> int:
         return self.dashboard_assessment_status_counts.get("pending", 0)
 
-    @rx.var
+    @rx.var(cache=True)
     def dashboard_assessments_completed_count(self) -> int:
         return self.dashboard_assessment_status_counts.get("completed", 0)
 
-    @rx.var
+    @rx.var(cache=True)
     def dashboard_assessments_in_progress_subtitle(self) -> str:
         return "assessment" if self.dashboard_assessments_in_progress_count == 1 else "assessments"
 
-    @rx.var
+    @rx.var(cache=True)
     def dashboard_assessments_pending_subtitle(self) -> str:
         return "assessment" if self.dashboard_assessments_pending_count == 1 else "assessments"
 
-    @rx.var
+    @rx.var(cache=True)
     def dashboard_assessments_completed_subtitle(self) -> str:
         return "assessment" if self.dashboard_assessments_completed_count == 1 else "assessments"
 
-    @rx.var
+    @rx.var(cache=True)
     def dashboard_assessments_not_completed_count(self) -> int:
         return self.dashboard_assessments_pending_count
 
-    @rx.var
+    @rx.var(cache=True)
     def dashboard_assessments_not_completed_subtitle(self) -> str:
         return self.dashboard_assessments_pending_subtitle
 
-    @rx.var
+    @rx.var(cache=True)
     def assessment_donut_segments(self) -> list[dict]:
         return get_assessment_donut_segment_data(
             self.dashboard_assessments_in_progress_count,
@@ -1530,7 +1591,7 @@ class AdminState(rx.State):
             self.dashboard_assessments_completed_count,
         )
 
-    @rx.var
+    @rx.var(cache=True)
     def assessment_donut_total_count(self) -> int:
         return (
             self.dashboard_assessments_in_progress_count
@@ -1538,7 +1599,7 @@ class AdminState(rx.State):
             + self.dashboard_assessments_completed_count
         )
 
-    @rx.var
+    @rx.var(cache=True)
     def assessment_donut_svg_html(self) -> str:
         return generate_assessment_donut_svg(
             self.dashboard_assessments_in_progress_count,
@@ -1623,14 +1684,14 @@ class AdminState(rx.State):
         self.new_assessment_candidate_ids = ids
 
     # ---- Computed filter vars — Add form ----
-    @rx.var
+    @rx.var(cache=True)
     def filtered_add_facilitators(self) -> list[Facilitator]:
         q = self.add_facilitator_search.lower().strip()
         if not q:
             return self.facilitators
         return [f for f in self.facilitators if q in f["name"].lower() or q in f["emp_id"].lower()]
 
-    @rx.var
+    @rx.var(cache=True)
     def selected_add_facilitator_names(self) -> list[str]:
         """Names of all selected facilitators (Add form)."""
         return [
@@ -1638,7 +1699,7 @@ class AdminState(rx.State):
             if f["emp_id"] in self.new_assessment_facilitator_ids
         ]
 
-    @rx.var
+    @rx.var(cache=True)
     def selected_add_facilitators_label(self) -> str:
         """Display label for the Add form facilitator trigger row."""
         count = len(self.new_assessment_facilitator_ids)
@@ -1652,7 +1713,7 @@ class AdminState(rx.State):
             return names[0] if names else ""
         return f"{count} facilitators selected"
 
-    @rx.var
+    @rx.var(cache=True)
     def filtered_add_candidates(self) -> list[Candidate]:
         q = self.add_candidate_search.lower().strip()
         if not q:
@@ -1784,14 +1845,14 @@ class AdminState(rx.State):
         self.edit_assessment_candidate_ids = ids
 
     # ---- Computed filter vars — Edit form ----
-    @rx.var
+    @rx.var(cache=True)
     def filtered_edit_facilitators(self) -> list[Facilitator]:
         q = self.edit_facilitator_search.lower().strip()
         if not q:
             return self.facilitators
         return [f for f in self.facilitators if q in f["name"].lower() or q in f["emp_id"].lower()]
 
-    @rx.var
+    @rx.var(cache=True)
     def selected_edit_facilitator_names(self) -> list[str]:
         """Names of all selected facilitators (Edit form)."""
         return [
@@ -1799,7 +1860,7 @@ class AdminState(rx.State):
             if f["emp_id"] in self.edit_assessment_facilitator_ids
         ]
 
-    @rx.var
+    @rx.var(cache=True)
     def selected_edit_facilitators_label(self) -> str:
         """Display label for the Edit form facilitator trigger row."""
         count = len(self.edit_assessment_facilitator_ids)
@@ -1813,7 +1874,7 @@ class AdminState(rx.State):
             return names[0] if names else ""
         return f"{count} facilitators selected"
 
-    @rx.var
+    @rx.var(cache=True)
     def filtered_edit_candidates(self) -> list[Candidate]:
         q = self.edit_candidate_search.lower().strip()
         if not q:
@@ -2035,7 +2096,7 @@ class AdminState(rx.State):
         else:
             await self.open_facilitators_modal()
 
-    @rx.var
+    @rx.var(cache=True)
     def dashboard_facilitators_modal_items(self) -> list[dict]:
         return [
             {
@@ -2068,7 +2129,7 @@ class AdminState(rx.State):
         else:
             await self.open_candidates_modal()
 
-    @rx.var
+    @rx.var(cache=True)
     def dashboard_candidates_modal_items(self) -> list[dict]:
         return [
             {
@@ -2696,19 +2757,19 @@ class AdminState(rx.State):
         if not value:
             self.selected_tests_assessment_index = -1
 
-    @rx.var
+    @rx.var(cache=True)
     def current_tests_assessment_name(self) -> str:
         if 0 <= self.selected_tests_assessment_index < len(self.assessments):
             return self.assessments[self.selected_tests_assessment_index]["name"]
         return ""
 
-    @rx.var
+    @rx.var(cache=True)
     def current_assessment_tests(self) -> list[str]:
         if 0 <= self.selected_tests_assessment_index < len(self.assessments):
             return self.assessments[self.selected_tests_assessment_index].get("tests", [])
         return []
 
-    @rx.var
+    @rx.var(cache=True)
     def current_assessment_tests_with_dates(self) -> list[dict]:
         """Returns list of formative test dicts with name and date for the open modal."""
         if 0 <= self.selected_tests_assessment_index < len(self.assessments):
@@ -2727,13 +2788,13 @@ class AdminState(rx.State):
             return items
         return []
 
-    @rx.var
+    @rx.var(cache=True)
     def current_assessment_final_test(self) -> str:
         if 0 <= self.selected_tests_assessment_index < len(self.assessments):
             return self.assessments[self.selected_tests_assessment_index].get("final_test", "Summative Test")
         return "Summative Test"
 
-    @rx.var
+    @rx.var(cache=True)
     def current_assessment_final_test_date(self) -> str:
         if 0 <= self.selected_tests_assessment_index < len(self.assessments):
             a = self.assessments[self.selected_tests_assessment_index]
@@ -2741,7 +2802,7 @@ class AdminState(rx.State):
             return a.get("test_dates", {}).get(final_name, "") or ""
         return ""
 
-    @rx.var
+    @rx.var(cache=True)
     def current_assessment_final_test_is_locked(self) -> bool:
         if 0 <= self.selected_tests_assessment_index < len(self.assessments):
             assessment = self.assessments[self.selected_tests_assessment_index]
@@ -2749,7 +2810,7 @@ class AdminState(rx.State):
             return bool(assessment.get("test_lock_states", {}).get(final_name, {}).get("is_locked"))
         return False
 
-    @rx.var
+    @rx.var(cache=True)
     def viewing_test_is_locked(self) -> bool:
         if 0 <= self.viewing_test_assessment_index < len(self.assessments):
             assessment = self.assessments[self.viewing_test_assessment_index]
@@ -2760,7 +2821,7 @@ class AdminState(rx.State):
             )
         return False
 
-    @rx.var
+    @rx.var(cache=True)
     def current_test_dates(self) -> dict:
         """Returns the test_dates dict for the currently open Type-of-Test dialog."""
         if 0 <= self.selected_tests_assessment_index < len(self.assessments):
@@ -2858,13 +2919,13 @@ class AdminState(rx.State):
             self.viewing_test_assessment_index = -1
             self.viewing_test_name = ""
 
-    @rx.var
+    @rx.var(cache=True)
     def viewing_test_assessment_name(self) -> str:
         if 0 <= self.viewing_test_assessment_index < len(self.assessments):
             return self.assessments[self.viewing_test_assessment_index]["name"]
         return ""
 
-    @rx.var
+    @rx.var(cache=True)
     def viewing_test_date(self) -> str:
         """Returns the per-test conducted date for the currently viewed test."""
         if 0 <= self.viewing_test_assessment_index < len(self.assessments):
@@ -2874,19 +2935,19 @@ class AdminState(rx.State):
             return test_dates.get(t_name, "")
         return ""
 
-    @rx.var
+    @rx.var(cache=True)
     def viewing_test_facilitator_name(self) -> str:
         if 0 <= self.viewing_test_assessment_index < len(self.assessments):
             return self.assessments[self.viewing_test_assessment_index]["facilitator_name"]
         return ""
 
-    @rx.var
+    @rx.var(cache=True)
     def viewing_test_facilitator_id(self) -> str:
         if 0 <= self.viewing_test_assessment_index < len(self.assessments):
             return self.assessments[self.viewing_test_assessment_index]["facilitator_id"]
         return ""
 
-    @rx.var
+    @rx.var(cache=True)
     def viewing_test_facilitator_email(self) -> str:
         if 0 <= self.viewing_test_assessment_index < len(self.assessments):
             fac_id = self.assessments[self.viewing_test_assessment_index]["facilitator_id"]
@@ -2894,7 +2955,7 @@ class AdminState(rx.State):
             return match["email"] if match else ""
         return ""
 
-    @rx.var
+    @rx.var(cache=True)
     def viewing_test_facilitators_list(self) -> list[Facilitator]:
         """Returns list of facilitator dicts for all facilitators assigned to the viewed assessment."""
         if 0 <= self.viewing_test_assessment_index < len(self.assessments):
@@ -2918,7 +2979,7 @@ class AdminState(rx.State):
             return result
         return []
 
-    @rx.var
+    @rx.var(cache=True)
     def viewing_test_candidates_list(self) -> list[Candidate]:
         if 0 <= self.viewing_test_assessment_index < len(self.assessments):
             c_ids = self.assessments[self.viewing_test_assessment_index]["assigned_candidates"]
@@ -2931,21 +2992,21 @@ class AdminState(rx.State):
         "Quality__Formative 1": "Quality_Technical_Stage1.xlsx",
     }
 
-    @rx.var
+    @rx.var(cache=True)
     def viewing_test_id(self) -> str:
         if 0 <= self.viewing_test_assessment_index < len(self.assessments):
             return f"{self.assessments[self.viewing_test_assessment_index]['name']}__{self.viewing_test_name}"
         return ""
 
-    @rx.var
+    @rx.var(cache=True)
     def viewing_test_qp_filename(self) -> str:
         return self.test_question_papers.get(self.viewing_test_id, "")
 
-    @rx.var
+    @rx.var(cache=True)
     def viewing_test_has_qp(self) -> bool:
         return bool(self.viewing_test_qp_filename)
 
-    @rx.var
+    @rx.var(cache=True)
     def viewing_test_is_final(self) -> bool:
         return self.viewing_test_name.lower() == "summative test"
 
@@ -3036,7 +3097,7 @@ class AdminReportsState(rx.State):
         if not self.selected_report_id:
             self.selected_report_id = report_data.get("report_id", "")
 
-    @rx.var
+    @rx.var(cache=True)
     def current_report(self) -> dict:
         for r in self.submitted_reports:
             if r["report_id"] == self.viewed_report_id:
@@ -3066,14 +3127,14 @@ class AdminReportsState(rx.State):
             "rbt_level": [],
         }
 
-    @rx.var
+    @rx.var(cache=True)
     def selected_report_preview(self) -> dict:
         for r in self.submitted_reports:
             if r["report_id"] == self.selected_report_id:
                 return r
         return self.submitted_reports[0] if self.submitted_reports else {}
 
-    @rx.var
+    @rx.var(cache=True)
     def filtered_reports(self) -> list[dict]:
         q = self.search_query.strip().lower()
         res = []
@@ -3086,28 +3147,28 @@ class AdminReportsState(rx.State):
                 idx += 1
         return res
 
-    @rx.var
+    @rx.var(cache=True)
     def total_reports_count(self) -> str:
         return str(len(self.submitted_reports))
 
-    @rx.var
+    @rx.var(cache=True)
     def total_candidates_count(self) -> str:
         return str(sum(r.get("candidate_count", 0) for r in self.submitted_reports))
 
-    @rx.var
+    @rx.var(cache=True)
     def average_score_str(self) -> str:
         if not self.submitted_reports:
             return "0%"
         avg = sum(r.get("overall_score", 0) for r in self.submitted_reports) / len(self.submitted_reports)
         return f"{round(avg)}%"
 
-    @rx.var
+    @rx.var(cache=True)
     def latest_report_date(self) -> str:
         if self.submitted_reports:
             return self.submitted_reports[0].get("submitted_date", "—")
         return "—"
 
-    @rx.var
+    @rx.var(cache=True)
     def showing_text(self) -> str:
         total = len(self.submitted_reports)
         filtered = len(self.filtered_reports)
@@ -3117,19 +3178,19 @@ class AdminReportsState(rx.State):
             return f"Showing 0 of {total} reports"
         return f"Showing 1-{filtered} of {total} reports"
 
-    @rx.var
+    @rx.var(cache=True)
     def preview_assessment_name(self) -> str:
         return self.selected_report_preview.get("assessment_name", "—")
 
-    @rx.var
+    @rx.var(cache=True)
     def preview_report_id(self) -> str:
         return self.selected_report_preview.get("report_id", "—")
 
-    @rx.var
+    @rx.var(cache=True)
     def preview_facilitator_name(self) -> str:
         return self.selected_report_preview.get("facilitator_name", "—")
 
-    @rx.var
+    @rx.var(cache=True)
     def preview_report_date_time(self) -> str:
         date = self.selected_report_preview.get("submitted_date", "")
         time = self.selected_report_preview.get("submitted_time", "")
@@ -3137,57 +3198,57 @@ class AdminReportsState(rx.State):
             return f"{date}, {time}"
         return date or "—"
 
-    @rx.var
+    @rx.var(cache=True)
     def preview_candidate_count(self) -> str:
         if not self.selected_report_preview or "candidate_count" not in self.selected_report_preview:
             return "—"
         return str(self.selected_report_preview.get("candidate_count", 0))
 
-    @rx.var
+    @rx.var(cache=True)
     def preview_score_str(self) -> str:
         if not self.selected_report_preview or "overall_score" not in self.selected_report_preview:
             return "—"
         score = self.selected_report_preview.get("overall_score", 0)
         return f"{score}%"
 
-    @rx.var
+    @rx.var(cache=True)
     def report_assessment_name(self) -> str:
         return self.current_report.get("assessment_name", "—")
 
-    @rx.var
+    @rx.var(cache=True)
     def report_facilitator_name(self) -> str:
         return self.current_report.get("facilitator_name", "—")
 
-    @rx.var
+    @rx.var(cache=True)
     def report_facilitator_id(self) -> str:
         return self.current_report.get("facilitator_id", "—")
 
-    @rx.var
+    @rx.var(cache=True)
     def report_assessment_date(self) -> str:
         return self.current_report.get("assessment_date", "—")
 
-    @rx.var
+    @rx.var(cache=True)
     def report_submitted_date(self) -> str:
         return self.current_report.get("submitted_date", "—")
 
-    @rx.var
+    @rx.var(cache=True)
     def report_submitted_time(self) -> str:
         return self.current_report.get("submitted_time", "")
 
-    @rx.var
+    @rx.var(cache=True)
     def report_candidate_count_str(self) -> str:
         cnt = self.current_report.get("candidate_count", 0)
         return str(cnt)
 
-    @rx.var
+    @rx.var(cache=True)
     def report_overall_score_int(self) -> int:
         return int(self.current_report.get("overall_score", 0))
 
-    @rx.var
+    @rx.var(cache=True)
     def report_overall_score_str(self) -> str:
         return f"{self.report_overall_score_int}%"
 
-    @rx.var
+    @rx.var(cache=True)
     def report_passed_count_str(self) -> str:
         cands = self.report_candidate_table_rows
         if cands:
@@ -3199,7 +3260,7 @@ class AdminReportsState(rx.State):
             return parts[0].strip()
         return "0"
 
-    @rx.var
+    @rx.var(cache=True)
     def report_failed_count_str(self) -> str:
         cands = self.report_candidate_table_rows
         if cands:
@@ -3207,7 +3268,7 @@ class AdminReportsState(rx.State):
             return str(failed)
         return "0"
 
-    @rx.var
+    @rx.var(cache=True)
     def report_pending_count_str(self) -> str:
         cands = self.report_candidate_table_rows
         if cands:
@@ -3215,7 +3276,7 @@ class AdminReportsState(rx.State):
             return str(pending)
         return "0"
 
-    @rx.var
+    @rx.var(cache=True)
     def report_pass_rate_str(self) -> str:
         rate = self.current_report.get("passing_rate", "")
         if rate:
@@ -3226,15 +3287,15 @@ class AdminReportsState(rx.State):
             return f"{round(passed / total * 100)}%"
         return "0%"
 
-    @rx.var
+    @rx.var(cache=True)
     def report_candidates(self) -> list[dict]:
         return self.current_report.get("candidates", [])
 
-    @rx.var
+    @rx.var(cache=True)
     def report_test_scores(self) -> list[dict]:
         return self.current_report.get("test_scores", [])
 
-    @rx.var
+    @rx.var(cache=True)
     def report_test_wise_rows(self) -> list[dict]:
         tests = self.current_report.get("test_scores", [])
         asmn_date = (self.current_report.get("assessment_date", "") or "").strip()
@@ -3271,7 +3332,7 @@ class AdminReportsState(rx.State):
             })
         return res
 
-    @rx.var
+    @rx.var(cache=True)
     def report_candidate_table_rows(self) -> list[dict]:
         cands = self.current_report.get("candidates", [])
         tests = self.current_report.get("test_scores", [])
@@ -3352,7 +3413,7 @@ class AdminReportsState(rx.State):
             })
         return res
 
-    @rx.var
+    @rx.var(cache=True)
     def report_remarks_rows(self) -> list[dict]:
         cands = self.report_candidate_table_rows
         if not cands:
@@ -3375,27 +3436,27 @@ class AdminReportsState(rx.State):
             })
         return res
 
-    @rx.var
+    @rx.var(cache=True)
     def report_co_scores(self) -> list[dict]:
         return self.current_report.get("co", [])
 
-    @rx.var
+    @rx.var(cache=True)
     def report_lo_scores(self) -> list[dict]:
         return self.current_report.get("lo", [])
 
-    @rx.var
+    @rx.var(cache=True)
     def report_knowledge_scores(self) -> list[dict]:
         return self.current_report.get("knowledge_type", [])
 
-    @rx.var
+    @rx.var(cache=True)
     def report_domain_scores(self) -> list[dict]:
         return self.current_report.get("domain", [])
 
-    @rx.var
+    @rx.var(cache=True)
     def report_rbt_scores(self) -> list[dict]:
         return self.current_report.get("rbt_level", [])
 
-    @rx.var
+    @rx.var(cache=True)
     def report_active_dimension_items(self) -> list[dict]:
         tab = self.report_detail_tab
         r = self.current_report
@@ -3453,7 +3514,7 @@ class AdminReportsState(rx.State):
             return items
         return r.get("test_scores", [])
 
-    @rx.var
+    @rx.var(cache=True)
     def report_insights_summary(self) -> dict:
         score = self.report_overall_score_int
         asmn = self.report_assessment_name
@@ -3605,7 +3666,7 @@ class AdminFeedbackState(rx.State):
         self.selected_entry = entries[0] if entries else {}
         self.show_details_panel = bool(entries)
 
-    @rx.var
+    @rx.var(cache=True)
     def candidate_entries(self) -> list[dict]:
         entries: list[dict] = []
         i = 1
@@ -3668,7 +3729,7 @@ class AdminFeedbackState(rx.State):
             i += 1
         return entries
 
-    @rx.var
+    @rx.var(cache=True)
     def facilitator_entries(self) -> list[dict]:
         entries: list[dict] = []
         i = 1
@@ -3726,7 +3787,7 @@ class AdminFeedbackState(rx.State):
             i += 1
         return entries
 
-    @rx.var
+    @rx.var(cache=True)
     def filtered_entries(self) -> list[dict]:
         if self.active_tab == "facilitator":
             res = []
@@ -3764,30 +3825,30 @@ class AdminFeedbackState(rx.State):
             res.append(e)
         return res
 
-    @rx.var
+    @rx.var(cache=True)
     def total_candidate_count(self) -> int:
         return len(self.raw_candidate_feedbacks)
 
-    @rx.var
+    @rx.var(cache=True)
     def total_facilitator_count(self) -> int:
         return len(self.raw_facilitator_feedbacks)
 
-    @rx.var
+    @rx.var(cache=True)
     def current_tab_count(self) -> int:
         return len(self.filtered_entries)
 
-    @rx.var
+    @rx.var(cache=True)
     def paginated_entries(self) -> list[dict]:
         start = (self.current_page - 1) * self.items_per_page
         end = start + self.items_per_page
         return self.filtered_entries[start:end]
 
-    @rx.var
+    @rx.var(cache=True)
     def total_pages(self) -> int:
         total = len(self.filtered_entries)
         return max(1, (total + self.items_per_page - 1) // self.items_per_page)
 
-    @rx.var
+    @rx.var(cache=True)
     def pagination_info_str(self) -> str:
         total = len(self.filtered_entries)
         if total == 0:
@@ -3796,7 +3857,7 @@ class AdminFeedbackState(rx.State):
         end = min(self.current_page * self.items_per_page, total)
         return f"Showing {start}–{end} of {total} entries"
 
-    @rx.var
+    @rx.var(cache=True)
     def selected_qa_pairs(self) -> list[dict]:
         if not isinstance(self.selected_entry, dict):
             return []
@@ -3805,18 +3866,18 @@ class AdminFeedbackState(rx.State):
             return pairs
         return []
 
-    @rx.var
+    @rx.var(cache=True)
     def selected_entry_tags(self) -> list[str]:
         if not isinstance(self.selected_entry, dict):
             return []
         tags = self.selected_entry.get("tags")
         return list(tags) if isinstance(tags, (list, tuple)) else []
 
-    @rx.var
+    @rx.var(cache=True)
     def selected_has_tags(self) -> bool:
         return len(self.selected_entry_tags) > 0
 
-    @rx.var
+    @rx.var(cache=True)
     def assessment_options(self) -> list[str]:
         """Return all persisted assessments, including assessments with no feedback yet."""
         opts = set()
@@ -3839,7 +3900,7 @@ class AdminFeedbackState(rx.State):
         return ["All Assessments"] + sorted(opts, key=str.casefold)
 
 
-    @rx.var
+    @rx.var(cache=True)
     def test_options(self) -> list[str]:
         """Return persisted tests for the selected assessment plus historical feedback tests."""
         opts = set()

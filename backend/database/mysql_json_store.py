@@ -12,10 +12,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy import create_engine, text
 
 from backend.database.mysql_unit_of_work import document_connection
-from backend.data_paths import DEFAULT_DATA_DIR
+from backend.data_paths import CONFIG_DIR
 
 
-CONFIGURATION_FILE = DEFAULT_DATA_DIR / "database_configurations.json"
+CONFIGURATION_FILE = CONFIG_DIR / "database_configurations.json"
 _ENGINE_LOCK = threading.RLock()
 _ENGINES: dict[str, Engine] = {}
 _SCHEMA_READY: set[str] = set()
@@ -188,19 +188,19 @@ class MySQLJSONStore:
     def get_document(self, document_key: str, default=None):
         if self.engine.dialect.name != "mysql":
             self.ensure_schema()
-        statement = select(_DOCUMENTS.c.payload).where(
+        statement = select(_DOCUMENTS.c.document_id, _DOCUMENTS.c.payload).where(
             _DOCUMENTS.c.document_id == self.document_id(document_key)
         )
         try:
             with document_connection(self) as connection:
-                payload = connection.execute(statement).scalar_one_or_none()
+                row = connection.execute(statement).one_or_none()
         except SQLAlchemyError as exc:
             raise ValueError(
                 f"MySQL data could not be read ({type(exc).__name__})."
             ) from None
-        if payload is None:
+        if row is None:
             return default
-        return payload
+        return row.payload
 
     def has_document(self, document_key: str) -> bool:
         if self.engine.dialect.name != "mysql":

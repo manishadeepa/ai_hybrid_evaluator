@@ -112,6 +112,20 @@ class FacilitatorDashboardService:
         return activity
 
     def get_assessments_overview(self, assessments):
+        from backend.repositories.json_repository import repository_read_scope
+
+        store = None
+        if hasattr(self.response_repository, "file_path"):
+            from backend.database.mysql_json_store import active_mysql_store
+            store = active_mysql_store()
+        if store is not None:
+            from backend.database.mysql_unit_of_work import mysql_read_scope
+            with mysql_read_scope(store), repository_read_scope():
+                return self._compute_assessments_overview(assessments)
+        with repository_read_scope():
+            return self._compute_assessments_overview(assessments)
+
+    def _compute_assessments_overview(self, assessments):
         responses = self.response_repository.get_all()
         assignments = self.assignment_repository.get_all()
         evaluations = self.evaluation_results.list_results()

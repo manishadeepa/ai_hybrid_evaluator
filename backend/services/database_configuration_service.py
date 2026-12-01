@@ -24,6 +24,7 @@ from backend.database.mysql_json_store import (
     invalidate_mysql_store_cache,
 )
 from backend.data_paths import (
+    CONFIG_DIR,
     DEFAULT_DATA_DIR,
     STABLE_DATA_DIRECTORIES,
     STABLE_DATA_FILES,
@@ -47,7 +48,11 @@ class DatabaseConfigurationService:
 
     def __init__(self, data_dir=None):
         self.data_dir = Path(data_dir) if data_dir is not None else DEFAULT_DATA_DIR
-        self.config_path = self.data_dir / "database_configurations.json"
+        self.config_path = (
+            Path(data_dir) / "database_configurations.json"
+            if data_dir is not None
+            else CONFIG_DIR / "database_configurations.json"
+        )
         self.certificate_dir = self.data_dir / "db_ca_certs"
 
     def _records(self):

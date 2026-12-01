@@ -309,16 +309,33 @@ def _authoritative_result_display(result: dict) -> dict:
 
 
 
+def _run_with_mysql_uow(fn):
+    """Execute a synchronous DB/repository read callback under a single read-only MySQL scope."""
+    from contextlib import nullcontext
+    from backend.database.mysql_json_store import active_mysql_store
+    from backend.database.mysql_unit_of_work import mysql_read_scope
+    from backend.repositories.json_repository import repository_read_scope
+    store = active_mysql_store()
+    read_ctx = mysql_read_scope(store) if store is not None else nullcontext()
+    with read_ctx, repository_read_scope():
+        return fn()
+
+
 def _load_workspace_snapshot(scope, papers, upload_dir, ai_results, include_progress):
     """Load a view in a worker, never from a computed property or by grading."""
     from backend.services.evaluation_result_service import EvaluationResultService
     from backend.services.assessment_progress_service import AssessmentProgressService
     from backend.repositories.json_repository import repository_read_scope
+    from backend.database.mysql_json_store import active_mysql_store
+    from backend.database.mysql_unit_of_work import mysql_read_scope
+    from contextlib import nullcontext
     aid, assessment_name, test_name, candidate = scope
     snapshot = {"scope": list(scope), "results": {}, "response": {}, "papers": {}, "errors": []}
     if not (aid or assessment_name):
         return snapshot
-    with repository_read_scope():
+    store = active_mysql_store()
+    read_ctx = mysql_read_scope(store) if store is not None else nullcontext()
+    with read_ctx, repository_read_scope():
         try:
             service = EvaluationResultService()
             catalog = service.assessments.load_assessments()
@@ -459,6 +476,10 @@ class FacilitatorState(rx.State):
         self.question_papers = {
             a["name"]: dict(a.get("question_papers", {})) for a in admin_state.assessments
         }
+        self.persisted_test_records = await asyncio.to_thread(
+            lambda: {row["test_id"]: row for row in AssessmentService().tests.repository.get_all()}
+        )
+        self.persisted_test_records_loaded = True
         return FacilitatorState.refresh_workspace_snapshot()
 
     @rx.event(background=True)
@@ -524,11 +545,33 @@ class FacilitatorState(rx.State):
                 self.selected_assessment_index = -1
                 return rx.toast.error(str(exc))
         self.selected_evaluation_test = self.selected_test_name
-        self.saved_assessment_weightages = await asyncio.to_thread(self._load_saved_weightages)
-        self.saved_assessment_pass_percentages = await asyncio.to_thread(self._load_saved_pass_percentages)
-        self.completed_assessments = await asyncio.to_thread(self._load_saved_completions)
+        if hasattr(self, "_load_all_workspace_data"):
+            w, p, c, t = await asyncio.to_thread(self._load_all_workspace_data)
+            self.saved_assessment_weightages = w
+            self.saved_assessment_pass_percentages = p
+            self.completed_assessments = c
+            self.persisted_test_records = t
+            self.persisted_test_records_loaded = True
+        else:
+            self.saved_assessment_weightages = self._load_saved_weightages()
+            self.saved_assessment_pass_percentages = self._load_saved_pass_percentages()
+            self.completed_assessments = self._load_saved_completions()
         # Routing also calls this method internally and treats a return as an error.
         # The workspace component mounts the refresh event after navigation.
+
+    def _load_all_workspace_data(self):
+        """Load weightages, pass percentages, completions, and test records in a single read-only MySQL connection."""
+        from backend.database.mysql_json_store import active_mysql_store
+        from backend.database.mysql_unit_of_work import mysql_read_scope
+        from contextlib import nullcontext
+        store = active_mysql_store()
+        read_ctx = mysql_read_scope(store) if store is not None else nullcontext()
+        with read_ctx:
+            w = self._load_saved_weightages()
+            p = self._load_saved_pass_percentages()
+            c = self._load_saved_completions()
+            t = {row["test_id"]: row for row in AssessmentService().tests.repository.get_all()}
+        return w, p, c, t
 
     async def _workspace_assessment(self):
         """Resolve display state against the assigned canonical assessment identity."""
@@ -548,7 +591,7 @@ class FacilitatorState(rx.State):
                 return dict(assessment)
         raise ValueError("Open an assessment assigned to you before creating a test.")
 
-    @rx.var
+    @rx.var(cache=True)
     async def assessment_management_progress(self) -> dict:
         snapshot = self._workspace_snapshot
         if snapshot.get("scope", [])[:2] != [self.selected_assessment_id, self.selected_assessment_name]:
@@ -598,7 +641,7 @@ class FacilitatorState(rx.State):
     def set_active_report_section(self, section: str):
         self.active_report_section = section
 
-    @rx.var
+    @rx.var(cache=True)
     def facilitator_display_name(self) -> str:
         """Exposes the facilitator's name from AuthState for use in the report detail view."""
         return "Ravi Kumar"
@@ -906,7 +949,7 @@ class FacilitatorState(rx.State):
             })
         return rows
 
-    @rx.var
+    @rx.var(cache=True)
     def is_overall_report_selected(self) -> bool:
         """True if the currently viewed report is the Overall Assessment Report."""
         return "overall" in (self.selected_report_test_name or "").lower()
@@ -1104,7 +1147,7 @@ class FacilitatorState(rx.State):
                 rows.append({"candidate": c_part, "remarks": str(remarks)})
         return rows
 
-    @rx.var
+    @rx.var(cache=True)
     def selected_report_test_meta(self) -> dict:
         """Badge label and date for the currently viewed report test."""
         test_name = self.selected_report_test_name
@@ -1462,7 +1505,7 @@ class FacilitatorState(rx.State):
             self.completed_assessments = updated
             self._persist_completions()
 
-    @rx.var
+    @rx.var(cache=True)
     def is_assessment_complete(self) -> bool:
         """True if the facilitator has explicitly marked the current assessment as Complete."""
         asmn = self.selected_assessment_name
@@ -1700,7 +1743,7 @@ class FacilitatorState(rx.State):
             "max_marks": str(int(max_marks)) if max_marks else "50",
         }
 
-    @rx.var
+    @rx.var(cache=True)
     def feedback_character_count(self) -> int:
         return len(self.facilitator_feedback_text)
 
@@ -2013,7 +2056,7 @@ class FacilitatorState(rx.State):
         test = service.tests.find_test(assessment_name, test_name)
         return bool(test and test.get("is_locked"))
 
-    @rx.var
+    @rx.var(cache=True)
     async def current_assessment_total_weightage(self) -> int:
         """Sum of current weightage inputs for the selected assessment."""
         items = await self.current_assessment_weightage_items
@@ -2027,7 +2070,7 @@ class FacilitatorState(rx.State):
                     pass
         return total
 
-    @rx.var
+    @rx.var(cache=True)
     async def current_assessment_total_weightage_str(self) -> str:
         val = await self.current_assessment_total_weightage
         return f"{val}%"
@@ -2057,7 +2100,7 @@ class FacilitatorState(rx.State):
 
         return None
 
-    @rx.var
+    @rx.var(cache=True)
     async def current_assessment_total_weighted_score_str(self) -> str:
         """Sum of weighted scores for evaluated tests in the current assessment."""
         asmn = self.selected_assessment_name
@@ -2085,7 +2128,7 @@ class FacilitatorState(rx.State):
         total_weighted = round(total_weighted, 1)
         return f"{total_weighted:.1f}"
 
-    @rx.var
+    @rx.var(cache=True)
     async def current_assessment_weightage_items(self) -> list[dict]:
         """Return assessment-level test items for the Weightage tab.
         Weightage is common to all candidates; no candidate-specific scores here."""
@@ -2430,20 +2473,20 @@ class FacilitatorState(rx.State):
     async def remove_current_test_question_paper(self):
         return await self.remove_test_question_paper(self.selected_test_name)
 
-    @rx.var
+    @rx.var(cache=True)
     def current_test_filename(self) -> str:
         """Returns the uploaded filename for the active test, or empty string."""
         qp_map = self.question_papers.get(self.selected_assessment_name, {})
         return qp_map.get(self.selected_test_name, "")
 
-    @rx.var
+    @rx.var(cache=True)
     def has_current_test_qp(self) -> bool:
         snapshot = self._workspace_snapshot
         if snapshot.get("scope", [])[:2] != [self.selected_assessment_id, self.selected_assessment_name]:
             return False
         return bool(snapshot.get("papers", {}).get(self.selected_test_name, False))
 
-    @rx.var
+    @rx.var(cache=True)
     def current_assessment_qp_dict(self) -> dict[str, str]:
         """Dictionary of { test_name: filename } for the active assessment."""
         return self.question_papers.get(self.selected_assessment_name, {})
@@ -2510,7 +2553,7 @@ class FacilitatorState(rx.State):
                 return bool(item.get("is_locked"))
         return False
 
-    @rx.var
+    @rx.var(cache=True)
     async def can_evaluate_selected_test(self) -> bool:
         auth_state = await self.get_state(AuthState)
         if not auth_state.is_facilitator_authenticated or not auth_state.facilitator_emp_id:
@@ -2525,7 +2568,7 @@ class FacilitatorState(rx.State):
                 )
         return False
 
-    @rx.var
+    @rx.var(cache=True)
     async def evaluation_permission_tooltip(self) -> str:
         if await self.is_selected_evaluation_test_locked:
             return "This test is locked and is view-only."
@@ -2598,7 +2641,10 @@ class FacilitatorState(rx.State):
             self.viewing_qp_assessment_name = ""
             self.viewing_qp_filename = ""
 
-    # â”€â”€ Dashboard computed vars â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── Dashboard computed vars ───────────────────────────────────────
+    persisted_test_records: dict[str, dict] = {}
+    persisted_test_records_loaded: bool = False
+
     @rx.var(cache=True)
     async def my_assessments(self) -> list[AssessmentDetail]:
         """Assessments assigned to this facilitator, each enriched with
@@ -2609,9 +2655,17 @@ class FacilitatorState(rx.State):
         fac_id = auth_state.facilitator_emp_id
         if not auth_state.is_facilitator_authenticated or not fac_id:
             return []
-        test_records = {
-            row["test_id"]: row for row in AssessmentService().tests.repository.get_all()
-        }
+        if self.persisted_test_records_loaded:
+            test_records = self.persisted_test_records
+        else:
+            from backend.repositories.json_repository import read_json_document
+            test_records = await asyncio.to_thread(
+                lambda: {
+                    row["test_id"]: row
+                    for row in (read_json_document(AssessmentService().tests.repository.file_path, []) or [])
+                    if isinstance(row, dict) and row.get("test_id")
+                }
+            )
         cur_fac_name = auth_state.facilitator_name
         if not cur_fac_name and fac_id:
             match = next((f for f in admin_state.facilitators if f["emp_id"].lower() == fac_id.lower()), None)
@@ -2797,26 +2851,26 @@ class FacilitatorState(rx.State):
     def set_show_all_facilitators_modal(self, val: bool):
         self.show_all_facilitators_modal = val
 
-    @rx.var
+    @rx.var(cache=True)
     async def dashboard_assessment_names(self) -> list[str]:
         all_mine = await self.my_assessments
         return [a["name"] for a in all_mine]
 
-    @rx.var
+    @rx.var(cache=True)
     async def effective_completion_assessment_name(self) -> str:
         names = await self.dashboard_assessment_names
         if self.dashboard_completion_assessment_name in names:
             return self.dashboard_completion_assessment_name
         return names[0] if names else ""
 
-    @rx.var
+    @rx.var(cache=True)
     async def effective_evaluation_assessment_name(self) -> str:
         names = await self.dashboard_assessment_names
         if self.dashboard_evaluation_assessment_name in names:
             return self.dashboard_evaluation_assessment_name
         return names[0] if names else ""
 
-    @rx.var
+    @rx.var(cache=True)
     async def effective_collaboration_assessment_name(self) -> str:
         names = await self.dashboard_assessment_names
         if self.dashboard_collaboration_assessment_name in names:
@@ -2855,7 +2909,7 @@ class FacilitatorState(rx.State):
             })
         return result
 
-    @rx.var
+    @rx.var(cache=True)
     async def collaboration_assigned_count(self) -> int:
         facs = await self.collaboration_assigned_facilitators
         return len(facs)
@@ -2866,12 +2920,12 @@ class FacilitatorState(rx.State):
         facs = await self.collaboration_assigned_facilitators
         return facs[:3]
 
-    @rx.var
+    @rx.var(cache=True)
     async def collaboration_has_more_facilitators(self) -> bool:
         """True when there are more than 3 assigned facilitators."""
         return await self.collaboration_assigned_count > 3
 
-    @rx.var
+    @rx.var(cache=True)
     async def collaboration_extra_count(self) -> int:
         """Number of facilitators not shown in the card preview (total - 3)."""
         count = await self.collaboration_assigned_count
@@ -2895,9 +2949,9 @@ class FacilitatorState(rx.State):
         all_mine = await self.my_assessments
         if not all_mine:
             return []
-        from backend.repositories.json_repository import repository_read_scope
-        with repository_read_scope():
-            return FacilitatorDashboardService().get_assessments_overview(all_mine)
+        return await asyncio.to_thread(
+            lambda: FacilitatorDashboardService().get_assessments_overview(all_mine)
+        )
 
     @rx.var(cache=True)
     async def filtered_dashboard_overview(self) -> list[dict]:
@@ -2906,7 +2960,7 @@ class FacilitatorState(rx.State):
             overview, self.dashboard_overview_search
         )
 
-    @rx.var
+    @rx.var(cache=True)
     async def all_assessments_modal_items(self) -> list[dict]:
         all_mine = await self.my_assessments
         return [
@@ -2918,7 +2972,7 @@ class FacilitatorState(rx.State):
             for i, a in enumerate(all_mine)
         ]
 
-    @rx.var
+    @rx.var(cache=True)
     async def candidate_completion_chart_data(self) -> dict:
         overview = await self.dashboard_assessments_overview
         target_name = await self.effective_completion_assessment_name
@@ -2945,27 +2999,27 @@ class FacilitatorState(rx.State):
             "segments": get_two_segment_donut_data(0, 0, "Completed", "Not Completed", "#10B981", "#F59E0B"),
         }
 
-    @rx.var
+    @rx.var(cache=True)
     async def candidate_completion_donut_segments(self) -> list[dict]:
         data = await self.candidate_completion_chart_data
         return data.get("segments", [])
 
-    @rx.var
+    @rx.var(cache=True)
     async def candidate_completion_total_count(self) -> int:
         data = await self.candidate_completion_chart_data
         return data.get("total", 0)
 
-    @rx.var
+    @rx.var(cache=True)
     async def candidate_completion_completed_count(self) -> int:
         data = await self.candidate_completion_chart_data
         return data.get("completed", 0)
 
-    @rx.var
+    @rx.var(cache=True)
     async def candidate_completion_not_completed_count(self) -> int:
         data = await self.candidate_completion_chart_data
         return data.get("not_completed", 0)
 
-    @rx.var
+    @rx.var(cache=True)
     async def evaluation_status_chart_data(self) -> dict:
         overview = await self.dashboard_assessments_overview
         target_name = await self.effective_evaluation_assessment_name
@@ -2992,39 +3046,39 @@ class FacilitatorState(rx.State):
             "segments": get_two_segment_donut_data(0, 0, "Evaluations Completed", "Pending Evaluations", "#10B981", "#F59E0B"),
         }
 
-    @rx.var
+    @rx.var(cache=True)
     async def evaluation_status_donut_segments(self) -> list[dict]:
         data = await self.evaluation_status_chart_data
         return data.get("segments", [])
 
-    @rx.var
+    @rx.var(cache=True)
     async def evaluation_status_total_count(self) -> int:
         data = await self.evaluation_status_chart_data
         return data.get("total", 0)
 
-    @rx.var
+    @rx.var(cache=True)
     async def evaluation_status_completed_count(self) -> int:
         data = await self.evaluation_status_chart_data
         return data.get("evaluations_completed", 0)
 
-    @rx.var
+    @rx.var(cache=True)
     async def evaluation_status_pending_count(self) -> int:
         data = await self.evaluation_status_chart_data
         return data.get("pending_evaluations", 0)
 
-    @rx.var
+    @rx.var(cache=True)
     async def completion_modal_title(self) -> str:
         name = await self.effective_completion_assessment_name
         status = self.completion_breakdown_status
         return f"{name} - {status} Candidate Tests"
 
-    @rx.var
+    @rx.var(cache=True)
     def completion_modal_col_name(self) -> str:
         if self.completion_breakdown_status == "Completed":
             return "Completed Candidate Tests"
         return "Not Completed Candidate Tests"
 
-    @rx.var
+    @rx.var(cache=True)
     async def completion_modal_items(self) -> list[dict]:
         overview = await self.dashboard_assessments_overview
         target_name = await self.effective_completion_assessment_name
@@ -3044,19 +3098,19 @@ class FacilitatorState(rx.State):
             for i, s in enumerate(test_stats)
         ]
 
-    @rx.var
+    @rx.var(cache=True)
     async def evaluation_modal_title(self) -> str:
         name = await self.effective_evaluation_assessment_name
         status = self.evaluation_breakdown_status
         return f"{name} - {status}"
 
-    @rx.var
+    @rx.var(cache=True)
     def evaluation_modal_col_name(self) -> str:
         if self.evaluation_breakdown_status == "Evaluations Completed":
             return "Evaluations Completed"
         return "Pending Evaluations"
 
-    @rx.var
+    @rx.var(cache=True)
     async def evaluation_modal_items(self) -> list[dict]:
         overview = await self.dashboard_assessments_overview
         target_name = await self.effective_evaluation_assessment_name
@@ -3448,7 +3502,7 @@ class FacilitatorState(rx.State):
         self.start_time_dropdown_open = False
         self.end_time_dropdown_open = False
 
-    @rx.var
+    @rx.var(cache=True)
     def filtered_start_time_options(self) -> list[str]:
         base = [
             f"{h:02d}:{m:02d} {p}"
@@ -3465,7 +3519,7 @@ class FacilitatorState(rx.State):
             matches.insert(0, formatted)
         return matches[:60]
 
-    @rx.var
+    @rx.var(cache=True)
     def filtered_end_time_options(self) -> list[str]:
         base = [
             f"{h:02d}:{m:02d} {p}"
@@ -3510,15 +3564,16 @@ class FacilitatorState(rx.State):
         if len(value) <= 200:
             self.new_test_description = value
 
-    @rx.var
+    @rx.var(cache=True)
     def new_test_desc_counter(self) -> str:
         return f"{len(self.new_test_description)}/200"
 
     async def open_add_test_modal(self):
         """Open the Add New Test modal and calculate next formative name."""
-        error = await self.load_persisted_assessment_workspace()
-        if error:
-            return error
+        if not getattr(self, "persisted_test_records_loaded", False) or (not self.selected_assessment_id and not self.selected_assessment_name):
+            error = await self.load_persisted_assessment_workspace()
+            if error:
+                return error
         try:
             assessment = await self._workspace_assessment()
         except ValueError as exc:
@@ -3562,10 +3617,6 @@ class FacilitatorState(rx.State):
 
     async def create_new_test(self):
         """Validate and add the newly configured test to current assessment."""
-        import time
-        _create_start = time.perf_counter()
-        print("\n[CREATE TEST TIMING] START", flush=True)
-
         test_name = self.new_test_name.strip()
         test_date = self.new_test_date.strip()
 
@@ -3639,15 +3690,12 @@ class FacilitatorState(rx.State):
         except Exception:
             pass
 
-        _step = time.perf_counter()
-        error = await self.load_persisted_assessment_workspace()
-        print(f"[CREATE TEST TIMING] load_persisted_assessment_workspace: {time.perf_counter() - _step:.3f}s", flush=True)
-        if error:
-            return error
+        if not getattr(self, "persisted_test_records_loaded", False) or (not self.selected_assessment_id and not self.selected_assessment_name):
+            error = await self.load_persisted_assessment_workspace()
+            if error:
+                return error
         try:
-            _step = time.perf_counter()
             assessment = await self._workspace_assessment()
-            print(f"[CREATE TEST TIMING] _workspace_assessment: {time.perf_counter() - _step:.3f}s", flush=True)
         except ValueError as exc:
             return rx.toast.error(str(exc))
         if not all_facilitators_approved(assessment):
@@ -3664,15 +3712,14 @@ class FacilitatorState(rx.State):
             if a.get("assessment_id") == assessment["assessment_id"]:
                 found = True
                 try:
-                    _step = time.perf_counter()
-                    updated = admin_state._add_assessment_test(
+                    updated = await asyncio.to_thread(
+                        admin_state._add_assessment_test,
                         dict(a), test_name, formatted_date, self.new_test_description.strip(),
                         self.new_test_type == "Summative",
                         test_type={"Objective": "objective", "Subjective": "subjective", "Hybrid": "mixed"}[self.new_question_type],
                         start_time=getattr(self, "new_test_start_time", "") or "",
                         end_time=getattr(self, "new_test_end_time", "") or "",
                         created_by=auth_state.facilitator_emp_id)
-                    print(f"[CREATE TEST TIMING] _add_assessment_test: {time.perf_counter() - _step:.3f}s", flush=True)
                 except (ValueError, OSError) as exc:
                     if "locked" in str(exc).casefold():
                         return [rx.toast.error(str(exc)), await self._refresh_after_locked_mutation()]
@@ -3695,17 +3742,11 @@ class FacilitatorState(rx.State):
         if not found:
             return rx.toast.error(f"Assessment '{name}' not found.")
 
-        # Reset Overall Report lock â€” facilitator must re-mark assessment Complete after adding tests
-        _step = time.perf_counter()
-        self._unmark_assessment_complete(name)
-        print(f"[CREATE TEST TIMING] _unmark_assessment_complete: {time.perf_counter() - _step:.3f}s", flush=True)
-
-        _step = time.perf_counter()
+        # Reset Overall Report lock — facilitator must re-mark assessment Complete after adding tests
+        await asyncio.to_thread(self._unmark_assessment_complete, name)
         await self.sync_assessment_weightage(name)
-        print(f"[CREATE TEST TIMING] sync_assessment_weightage: {time.perf_counter() - _step:.3f}s", flush=True)
 
         self.show_add_test_modal = False
-        print(f"[CREATE TEST TIMING] TOTAL HANDLER: {time.perf_counter() - _create_start:.3f}s", flush=True)
         return [
             rx.toast.success(f"Test '{test_name}' created successfully!"),
             FacilitatorState.refresh_workspace_snapshot(),
@@ -4017,7 +4058,7 @@ class FacilitatorState(rx.State):
                 return [rx.toast.error(str(exc)), FacilitatorState.refresh_locked_test_state()]
             return rx.toast.error(str(exc))
 
-    @rx.var
+    @rx.var(cache=True)
     def assessment_evaluation_results(self) -> dict[str, dict]:
         """Memory view refreshed on selection, page load, and finalized evaluations."""
         snapshot = getattr(self, "_workspace_snapshot", {})
@@ -4390,23 +4431,23 @@ class FacilitatorState(rx.State):
     def set_show_ai_detail_modal(self, value: bool):
         self.show_ai_detail_modal = value
 
-    @rx.var
+    @rx.var(cache=True)
     def selected_ai_candidate_data(self) -> dict:
         """Returns the active candidate's AI evaluation details."""
         return self.ai_candidates_data.get(self.selected_ai_candidate_id, self.ai_candidates_data["EMP-101"])
 
-    @rx.var
+    @rx.var(cache=True)
     def selected_ai_candidate_questions(self) -> list[dict]:
         """Returns question breakdown list for the selected candidate."""
         data = self.selected_ai_candidate_data
         return data.get("questions_breakdown", []) if data else []
 
-    @rx.var
+    @rx.var(cache=True)
     def average_ai_score(self) -> int:
         scores = [v["total_score"] for v in self.ai_candidates_data.values()]
         return sum(scores) // len(scores) if scores else 0
 
-    @rx.var
+    @rx.var(cache=True)
     def highest_ai_score(self) -> int:
         scores = [v["total_score"] for v in self.ai_candidates_data.values()]
         return max(scores) if scores else 0
@@ -4920,19 +4961,19 @@ class FacilitatorState(rx.State):
         if val.strip():
             self.close_assessment_feedback_additional_error = ""
 
-    @rx.var
+    @rx.var(cache=True)
     def close_assessment_feedback_avg_score(self) -> float:
         ratings = [q.get("rating", 0) for q in self.close_assessment_feedback_questions if q.get("rating", 0) > 0]
         if not ratings:
             return 0.0
         return round(sum(ratings) / len(ratings), 1)
 
-    @rx.var
+    @rx.var(cache=True)
     def close_assessment_feedback_avg_score_str(self) -> str:
         avg = self.close_assessment_feedback_avg_score
         return f"{avg:.1f} / 5"
 
-    @rx.var
+    @rx.var(cache=True)
     def close_assessment_feedback_avg_stars_count(self) -> int:
         return round(self.close_assessment_feedback_avg_score)
 
@@ -5056,7 +5097,7 @@ class FacilitatorState(rx.State):
     def set_results_test_wise_sub_tab(self, sub_tab: str):
         self.results_test_wise_sub_tab = sub_tab
 
-    @rx.var
+    @rx.var(cache=True)
     async def results_effective_analysis_test(self) -> str:
         if self.results_selected_analysis_test:
             return self.results_selected_analysis_test
@@ -5065,7 +5106,7 @@ class FacilitatorState(rx.State):
             return tests[0]["name"]
         return ""
 
-    @rx.var
+    @rx.var(cache=True)
     async def results_effective_test(self) -> str:
         if self.results_selected_test:
             return self.results_selected_test
@@ -5074,7 +5115,7 @@ class FacilitatorState(rx.State):
             return tests[0]["name"]
         return ""
 
-    @rx.var
+    @rx.var(cache=True)
     def results_selected_test_display(self) -> str:
         return self.results_selected_test if self.results_selected_test else "All Tests (Overall)"
 
@@ -5262,7 +5303,7 @@ class FacilitatorState(rx.State):
                     options.append(t_name)
         return options
 
-    @rx.var
+    @rx.var(cache=True)
     def results_eval_status(self) -> str:
         """'Evaluated' or 'Not Evaluated' for the selected candidate + test combo."""
         cand = self.results_selected_candidate
@@ -5281,7 +5322,7 @@ class FacilitatorState(rx.State):
                 return "Evaluated"
         return "Not Evaluated"
 
-    @rx.var
+    @rx.var(cache=True)
     def results_eval_date(self) -> str:
         """Submission / eval date for the selected candidate + test."""
         cand = self.results_selected_candidate
@@ -5300,7 +5341,7 @@ class FacilitatorState(rx.State):
                 return val.get("eval_date", "")
         return ""
 
-    @rx.var
+    @rx.var(cache=True)
     def results_question_analysis_items(self) -> list[dict]:
         """Question-wise breakdown for the selected candidate + test, or average question performance across all candidates for the selected test.
         Each item: q_no, q_display, question, marks_obtained, max_marks, score_pct_num, score_pct, remarks, bar_pct, r_color, r_bg, justification."""
@@ -5474,7 +5515,7 @@ class FacilitatorState(rx.State):
                 return items
         return []
 
-    @rx.var
+    @rx.var(cache=True)
     def results_performance_summary(self) -> dict:
         """Performance summary card data: total_questions, marks_str, normalized_str, status."""
         cand = self.results_selected_candidate
@@ -5519,7 +5560,7 @@ class FacilitatorState(rx.State):
                 }
         return {"total_questions": "â€”", "marks_str": "â€”", "normalized_str": "â€”", "status": "â€”", "status_color": "#475467"}
 
-    @rx.var
+    @rx.var(cache=True)
     def current_results_data(self) -> dict:
         """Build results data exclusively from real AI evaluation results.
         Overall Assessment Score = sum(normalized_score * weightage / 100) for each test.
@@ -5760,7 +5801,7 @@ class FacilitatorState(rx.State):
             }
 
 
-    @rx.var
+    @rx.var(cache=True)
     def results_pass_percentage(self) -> int:
         """Dynamic pass percentage for the selected test or overall assessment, read from saved weightages/configuration."""
         target_test = (self.results_selected_test or self.selected_test_name).strip()
@@ -5771,71 +5812,71 @@ class FacilitatorState(rx.State):
             val = self.get_assessment_overall_pass_percentage(asmn)
         return int(round(val))
 
-    @rx.var
+    @rx.var(cache=True)
     def results_pass_percentage_str(self) -> str:
         return f"{self.results_pass_percentage}%"
 
-    @rx.var
+    @rx.var(cache=True)
     def results_pass_line_top(self) -> str:
         pct = max(0, min(100, self.results_pass_percentage))
         return f"{100 - pct}%"
 
-    @rx.var
+    @rx.var(cache=True)
     def results_pass_badge_top(self) -> str:
         pct = max(0, min(100, self.results_pass_percentage))
         return f"calc({100 - pct}% - 14px)"
 
-    @rx.var
+    @rx.var(cache=True)
     def results_pass_line_bottom(self) -> str:
         pct = max(0, min(100, self.results_pass_percentage))
         return f"{pct}%"
 
-    @rx.var
+    @rx.var(cache=True)
     def results_is_passing(self) -> bool:
         return self.current_results_data.get("overall_score", 0) >= self.results_pass_percentage
 
-    @rx.var
+    @rx.var(cache=True)
     def results_has_data(self) -> bool:
         """True only when real evaluation data exists for the current selection."""
         return bool(self.current_results_data)
 
-    @rx.var
+    @rx.var(cache=True)
     def results_overall_score_val(self) -> str:
         return str(self.current_results_data.get("overall_score", 0))
 
-    @rx.var
+    @rx.var(cache=True)
     def results_final_test_score_val(self) -> str:
         return str(self.current_results_data.get("final_test_score", 0))
 
-    @rx.var
+    @rx.var(cache=True)
     def results_overall_score_pct_str(self) -> str:
         return f"{self.current_results_data.get('overall_score', 0)}%"
 
-    @rx.var
+    @rx.var(cache=True)
     def results_final_test_score_pct_str(self) -> str:
         return f"{self.current_results_data.get('final_test_score', 0)}%"
 
-    @rx.var
+    @rx.var(cache=True)
     def results_passing_rate_val(self) -> str:
         return str(self.current_results_data.get("passing_rate", "N/A"))
 
-    @rx.var
+    @rx.var(cache=True)
     def results_passing_count_val(self) -> str:
         return str(self.current_results_data.get("passing_count", "No results yet"))
 
-    @rx.var
+    @rx.var(cache=True)
     def results_insight_diff_val(self) -> int:
         return int(self.current_results_data.get("insight_diff", 0))
 
-    @rx.var
+    @rx.var(cache=True)
     def results_insight_start_val(self) -> str:
         return str(self.current_results_data.get("insight_start", ""))
 
-    @rx.var
+    @rx.var(cache=True)
     def results_insight_end_val(self) -> str:
         return str(self.current_results_data.get("insight_end", ""))
 
-    @rx.var
+    @rx.var(cache=True)
     def results_chart_title(self) -> str:
         tab = self.results_active_dimension_tab
         cand = self.results_selected_candidate
@@ -5857,7 +5898,7 @@ class FacilitatorState(rx.State):
             return f"Question-wise Analysis{test_str} ({cand})"
         return f"Performance Analysis ({cand})"
 
-    @rx.var
+    @rx.var(cache=True)
     def results_active_dimension_summary(self) -> dict:
         """Returns summary stats for the currently active dimension tab:
         total_label, total_val, passing_label, passing_val, avg_label, avg_val, status, is_passed, info_text."""
@@ -5986,21 +6027,21 @@ class FacilitatorState(rx.State):
             "info_text": f"Pass mark is set to {pass_pct}%.",
         }
 
-    @rx.var
+    @rx.var(cache=True)
     def results_tests_items(self) -> list[dict]:
         return self.current_results_data.get("tests", [])
 
-    @rx.var
+    @rx.var(cache=True)
     def results_test_breakdown(self) -> list[dict]:
         """Per-test breakdown (marks, normalized score, weightage, weighted score) for selected candidate."""
         return self.current_results_data.get("test_breakdown", [])
 
-    @rx.var
+    @rx.var(cache=True)
     def results_has_breakdown(self) -> bool:
         """True when a specific candidate is selected and has test breakdown entries."""
         return bool(self.results_test_breakdown)
 
-    @rx.var
+    @rx.var(cache=True)
     def results_current_dimension_items(self) -> list[dict]:
         tab = self.results_active_dimension_tab
         if tab == "test_wise":
@@ -6024,27 +6065,27 @@ class FacilitatorState(rx.State):
         target_test = (self.results_selected_test or self.selected_test_name or "Overall").strip()
         return [{"name": target_test, "score": score}]
 
-    @rx.var
+    @rx.var(cache=True)
     def results_co_items(self) -> list[dict]:
         return self.current_results_data.get("co", [])
 
-    @rx.var
+    @rx.var(cache=True)
     def results_lo_items(self) -> list[dict]:
         return self.current_results_data.get("lo", [])
 
-    @rx.var
+    @rx.var(cache=True)
     def results_kt_items(self) -> list[dict]:
         return self.current_results_data.get("knowledge_type", [])
 
-    @rx.var
+    @rx.var(cache=True)
     def results_domain_items(self) -> list[dict]:
         return self.current_results_data.get("domain", [])
 
-    @rx.var
+    @rx.var(cache=True)
     def results_rbt_items(self) -> list[dict]:
         return self.current_results_data.get("rbt_level", [])
 
-    @rx.var
+    @rx.var(cache=True)
     def results_candidate_summary_rows(self) -> list[dict]:
         """Build the candidate summary table exclusively from real AI results.
         Overall Score = sum(normalized_score * weightage / 100) for each evaluated test.
@@ -6661,7 +6702,7 @@ class FacilitatorState(rx.State):
             return f"Question-wise Analysis ({t_name})"
         return "Performance Analysis"
 
-    @rx.var
+    @rx.var(cache=True)
     def results_pass_badge_label(self) -> str:
         if self.results_view_mode == "individual":
             return f"Pass Mark: {self.results_pass_percentage}%"
@@ -6770,12 +6811,12 @@ class FacilitatorState(rx.State):
     def set_eval_files_selected_candidate(self, candidate_name: str):
         self.eval_files_selected_candidate = candidate_name
 
-    @rx.var
+    @rx.var(cache=True)
     def is_all_candidates_evaluation(self) -> bool:
         """True when 'All Candidates' is selected in the Evaluation page candidate dropdown."""
         return self.selected_evaluation_candidate == "All Candidates"
 
-    @rx.var
+    @rx.var(cache=True)
     async def evaluation_candidate_options(self) -> list[str]:
         """Derive candidate options from the real assigned candidates in the current assessment, with 'All Candidates' included."""
         mine = await self.my_assessments
@@ -6825,40 +6866,40 @@ class FacilitatorState(rx.State):
         self._restore_selected_ai_run()
         return FacilitatorState.refresh_workspace_snapshot(False)
 
-    @rx.var
+    @rx.var(cache=True)
     def current_candidate_eval_data(self) -> dict:
         snapshot = self._workspace_snapshot
         scope = [self.selected_assessment_id, self.selected_assessment_name,
                  self.selected_test_name, self.selected_evaluation_candidate]
         return snapshot.get("response", {}) if snapshot.get("scope") == scope else {}
 
-    @rx.var
+    @rx.var(cache=True)
     def has_submitted_response(self) -> bool:
         """True if the selected candidate has a real submitted response, or True for All Candidates cohort."""
         if self.selected_evaluation_candidate == "All Candidates":
             return True
         return bool(self.current_candidate_eval_data.get("responses"))
 
-    @rx.var
+    @rx.var(cache=True)
     def has_ai_evaluated_current_candidate(self) -> bool:
         """True if real AI evaluation has been run for the current candidate."""
         return self.real_ai_score_display not in ("", "\u2014", "\u2013", "â€”", "â€“")
 
-    @rx.var
+    @rx.var(cache=True)
     def current_candidate_ai_total_score_only(self) -> str:
         disp = self.current_candidate_ai_score_display
         if "/" in disp:
             return disp.split("/")[0].strip()
         return disp if disp != "â€”" else "0"
 
-    @rx.var
+    @rx.var(cache=True)
     def current_candidate_ai_max_val(self) -> str:
         disp = self.current_candidate_ai_score_display
         if "/" in disp:
             return disp.split("/")[1].strip()
         return self.real_ai_max_score_display if self.real_ai_max_score_display != "â€”" else "0"
 
-    @rx.var
+    @rx.var(cache=True)
     async def current_candidate_submitted_on(self) -> str:
         if self.selected_evaluation_candidate == "All Candidates":
             mine = await self.my_assessments
@@ -6869,17 +6910,17 @@ class FacilitatorState(rx.State):
             return "All Assigned Candidates"
         return self.current_candidate_eval_data.get("submitted_on", "Not Submitted")
 
-    @rx.var
+    @rx.var(cache=True)
     def current_candidate_excel_file(self) -> str:
         if self.selected_evaluation_candidate == "All Candidates":
             return "All candidate responses (Batch)"
         return self.current_candidate_eval_data.get("excel_file", "No response file available")
 
-    @rx.var
+    @rx.var(cache=True)
     def current_candidate_responses(self) -> list[dict]:
         return self.current_candidate_eval_data.get("responses", [])
 
-    @rx.var
+    @rx.var(cache=True)
     async def submitted_candidate_options(self) -> list[str]:
         """Populate dropdown dynamically with candidates for currently selected assessment and test."""
         asmn = self.selected_assessment_name
@@ -6888,57 +6929,61 @@ class FacilitatorState(rx.State):
             return []
         mine = await self.my_assessments
         match = next((a for a in mine if a["name"] == asmn), None)
-        options = []
-        seen = set()
-        if match:
-            for c in match.get("candidate_details", []):
-                cand_id = str(c.get("emp_id", "")).strip()
-                cand_name = str(c.get("name", "")).strip()
-                label = f"{cand_name} ({cand_id})" if cand_name and cand_id else (cand_name or cand_id)
-                if label and label not in options:
-                    options.append(label)
-                    if cand_id:
-                        seen.add(cand_id.casefold())
-                    if cand_name:
-                        seen.add(cand_name.casefold())
-        if not options:
-            try:
-                from backend.repositories.assessment_repository import AssessmentRepository
-                from backend.repositories.candidate_repository import CandidateRepository
-                assessments = AssessmentRepository().get_all()
-                cand_map = {str(c.get("candidate_id", "")).casefold(): c for c in CandidateRepository().get_all()}
-                for a in assessments:
-                    if str(a.get("name", "")).casefold() == asmn.casefold():
-                        for cid in a.get("assigned_candidates", []):
-                            cand = cand_map.get(str(cid).strip().casefold())
-                            cname = cand.get("name", "") if cand else ""
-                            label = f"{cname} ({cid})" if cname and cid else (cname or str(cid))
-                            if label and label not in options:
-                                options.append(label)
-                                if cid:
-                                    seen.add(str(cid).casefold())
-                                if cname:
-                                    seen.add(cname.casefold())
-            except Exception:
-                pass
-        if test_name:
-            try:
-                from backend.repositories.response_repository import ResponseRepository
-                for r in ResponseRepository().get_all():
-                    if str(r.get("assessment_name", "")).casefold() == asmn.casefold() and str(r.get("test_name", "")).casefold() == test_name.casefold():
-                        cid = str(r.get("candidate_id", "")).strip()
-                        cname = str(r.get("candidate_name", "")).strip()
-                        if cid.casefold() not in seen and cname.casefold() not in seen:
-                            label = f"{cname} ({cid})" if cname and cid else (cname or cid)
-                            if label and label not in options:
-                                options.append(label)
-                                if cid:
-                                    seen.add(cid.casefold())
-                                if cname:
-                                    seen.add(cname.casefold())
-            except Exception:
-                pass
-        return options
+
+        def _compute():
+            options = []
+            seen = set()
+            if match:
+                for c in match.get("candidate_details", []):
+                    cand_id = str(c.get("emp_id", "")).strip()
+                    cand_name = str(c.get("name", "")).strip()
+                    label = f"{cand_name} ({cand_id})" if cand_name and cand_id else (cand_name or cand_id)
+                    if label and label not in options:
+                        options.append(label)
+                        if cand_id:
+                            seen.add(cand_id.casefold())
+                        if cand_name:
+                            seen.add(cand_name.casefold())
+            if not options:
+                try:
+                    from backend.repositories.assessment_repository import AssessmentRepository
+                    from backend.repositories.candidate_repository import CandidateRepository
+                    assessments = AssessmentRepository().get_all()
+                    cand_map = {str(c.get("candidate_id", "")).casefold(): c for c in CandidateRepository().get_all()}
+                    for a in assessments:
+                        if str(a.get("name", "")).casefold() == asmn.casefold():
+                            for cid in a.get("assigned_candidates", []):
+                                cand = cand_map.get(str(cid).strip().casefold())
+                                cname = cand.get("name", "") if cand else ""
+                                label = f"{cname} ({cid})" if cname and cid else (cname or str(cid))
+                                if label and label not in options:
+                                    options.append(label)
+                                    if cid:
+                                        seen.add(str(cid).casefold())
+                                    if cname:
+                                        seen.add(cname.casefold())
+                except Exception:
+                    pass
+            if test_name:
+                try:
+                    from backend.repositories.response_repository import ResponseRepository
+                    for r in ResponseRepository().get_all():
+                        if str(r.get("assessment_name", "")).casefold() == asmn.casefold() and str(r.get("test_name", "")).casefold() == test_name.casefold():
+                            cid = str(r.get("candidate_id", "")).strip()
+                            cname = str(r.get("candidate_name", "")).strip()
+                            if cid.casefold() not in seen and cname.casefold() not in seen:
+                                label = f"{cname} ({cid})" if cname and cid else (cname or cid)
+                                if label and label not in options:
+                                    options.append(label)
+                                    if cid:
+                                        seen.add(cid.casefold())
+                                    if cname:
+                                        seen.add(cname.casefold())
+                except Exception:
+                    pass
+            return options
+
+        return await asyncio.to_thread(globals().get("_run_with_mysql_uow") or (lambda fn: fn()), _compute)
 
     # ── Evaluation Tab Stats ───────────────────────────────────────────────────
     show_candidate_submission_popup: bool = False
@@ -6952,7 +6997,7 @@ class FacilitatorState(rx.State):
     def set_show_candidate_submission_popup(self, val: bool):
         self.show_candidate_submission_popup = val
 
-    @rx.var
+    @rx.var(cache=True)
     async def eval_total_assigned_count(self) -> int:
         """Total candidates assigned to the selected test/assessment."""
         asmn = self.selected_assessment_name
@@ -6963,19 +7008,25 @@ class FacilitatorState(rx.State):
             return 0
         a_id = match.get("assessment_id", "")
         if a_id and test_name:
-            try:
-                from backend.repositories.test_repository import TestRepository
-                from backend.repositories.test_candidate_repository import TestCandidateRepository
-                t_match = next((t for t in TestRepository().get_all() if t.get("assessment_id") == a_id and t.get("test_name") == test_name), None)
-                if t_match:
-                    assigned = [r for r in TestCandidateRepository().get_all() if r.get("test_id") == t_match["test_id"]]
-                    if assigned:
-                        return len(assigned)
-            except Exception:
-                pass
+            def _count():
+                try:
+                    from backend.repositories.test_repository import TestRepository
+                    from backend.repositories.test_candidate_repository import TestCandidateRepository
+                    t_match = next((t for t in TestRepository().get_all() if t.get("assessment_id") == a_id and t.get("test_name") == test_name), None)
+                    if t_match:
+                        assigned = [r for r in TestCandidateRepository().get_all() if r.get("test_id") == t_match["test_id"]]
+                        if assigned:
+                            return len(assigned)
+                except Exception:
+                    pass
+                return None
+
+            res = await asyncio.to_thread(globals().get("_run_with_mysql_uow") or (lambda fn: fn()), _count)
+            if res is not None:
+                return res
         return len(match.get("candidate_details", []))
 
-    @rx.var
+    @rx.var(cache=True)
     async def eval_submitted_count(self) -> int:
         """Number of candidates who submitted responses for the selected test."""
         asmn = self.selected_assessment_name
@@ -6984,162 +7035,35 @@ class FacilitatorState(rx.State):
             return 0
         mine = await self.my_assessments
         match = next((a for a in mine if a["name"] == asmn), None)
-        seen: set[str] = set()
-        count = 0
-        if match:
-            for c in match.get("candidate_details", []):
-                cand_id = str(c.get("emp_id", "")).strip()
-                cand_name = str(c.get("name", "")).strip()
-                label = f"{cand_name} ({cand_id})" if cand_name and cand_id else (cand_name or cand_id)
-                resp = _find_candidate_response(label, test_name, asmn)
-                if resp and resp.get("responses"):
-                    count += 1
-                    seen.add(cand_id.casefold())
-                    seen.add(cand_name.casefold())
-        # Check test_candidates.json
-        if match and test_name:
-            try:
-                from backend.repositories.test_repository import TestRepository
-                from backend.repositories.test_candidate_repository import TestCandidateRepository
-                a_id = match.get("assessment_id", "")
-                t_match = next((t for t in TestRepository().get_all() if t.get("assessment_id") == a_id and t.get("test_name") == test_name), None)
-                if t_match:
-                    for tc in TestCandidateRepository().get_all():
-                        if tc.get("test_id") == t_match["test_id"] and tc.get("status") == "Submitted":
-                            cid = str(tc.get("candidate_id", "")).strip()
-                            if cid.casefold() not in seen:
-                                count += 1
-                                seen.add(cid.casefold())
-            except Exception:
-                pass
-        try:
-            from backend.repositories.response_repository import ResponseRepository
-            for r in ResponseRepository().get_all():
-                if r.get("status") == "Submitted":
-                    if (str(r.get("assessment_name", "")).casefold() == asmn.casefold()
-                            and str(r.get("test_name", "")).casefold() == test_name.casefold()):
-                        cid = str(r.get("candidate_id", "")).strip()
-                        cname = str(r.get("candidate_name", "")).strip()
-                        if cid.casefold() not in seen and cname.casefold() not in seen:
-                            count += 1
-                            seen.add(cid.casefold())
-                            seen.add(cname.casefold())
-        except Exception:
-            pass
-        return count
 
-    @rx.var
-    async def eval_not_submitted_count(self) -> int:
-        """Number of candidates who have NOT submitted for the selected test."""
-        asmn = self.selected_assessment_name
-        test_name = self.selected_evaluation_test or self.selected_test_name
-        mine = await self.my_assessments
-        match = next((a for a in mine if a["name"] == asmn), None)
-        total = len(match.get("candidate_details", [])) if match else 0
-        if match and test_name:
-            try:
-                from backend.repositories.test_repository import TestRepository
-                from backend.repositories.test_candidate_repository import TestCandidateRepository
-                a_id = match.get("assessment_id", "")
-                t_match = next((t for t in TestRepository().get_all() if t.get("assessment_id") == a_id and t.get("test_name") == test_name), None)
-                if t_match:
-                    assigned = [r for r in TestCandidateRepository().get_all() if r.get("test_id") == t_match["test_id"]]
-                    if assigned:
-                        total = len(assigned)
-            except Exception:
-                pass
-        if not asmn or not test_name:
-            return total
-        seen: set[str] = set()
-        submitted = 0
-        if match:
-            for c in match.get("candidate_details", []):
-                cand_id = str(c.get("emp_id", "")).strip()
-                cand_name = str(c.get("name", "")).strip()
-                label = f"{cand_name} ({cand_id})" if cand_name and cand_id else (cand_name or cand_id)
-                resp = _find_candidate_response(label, test_name, asmn)
-                if resp and resp.get("responses"):
-                    submitted += 1
-                    seen.add(cand_id.casefold())
-                    seen.add(cand_name.casefold())
-        if match and test_name:
-            try:
-                from backend.repositories.test_repository import TestRepository
-                from backend.repositories.test_candidate_repository import TestCandidateRepository
-                a_id = match.get("assessment_id", "")
-                t_match = next((t for t in TestRepository().get_all() if t.get("assessment_id") == a_id and t.get("test_name") == test_name), None)
-                if t_match:
-                    for tc in TestCandidateRepository().get_all():
-                        if tc.get("test_id") == t_match["test_id"] and tc.get("status") == "Submitted":
-                            cid = str(tc.get("candidate_id", "")).strip()
-                            if cid.casefold() not in seen:
-                                submitted += 1
-                                seen.add(cid.casefold())
-            except Exception:
-                pass
-        try:
-            from backend.repositories.response_repository import ResponseRepository
-            for r in ResponseRepository().get_all():
-                if r.get("status") == "Submitted":
-                    if (str(r.get("assessment_name", "")).casefold() == asmn.casefold()
-                            and str(r.get("test_name", "")).casefold() == test_name.casefold()):
-                        cid = str(r.get("candidate_id", "")).strip()
-                        cname = str(r.get("candidate_name", "")).strip()
-                        if cid.casefold() not in seen and cname.casefold() not in seen:
-                            submitted += 1
-                            seen.add(cid.casefold())
-                            seen.add(cname.casefold())
-        except Exception:
-            pass
-        return max(0, total - submitted)
-
-    @rx.var
-    async def eval_candidate_submission_list(self) -> list[dict]:
-        """List of dicts {sno, name, status, submitted_on} for all assigned candidates for popup table."""
-        import re
-        asmn = self.selected_assessment_name
-        test_name = self.selected_evaluation_test or self.selected_test_name
-        mine = await self.my_assessments
-        seen: set[str] = set()
-        submitted_set: set[str] = set()
-        # Map cand_id -> submitted_at timestamp
-        submitted_at_map: dict[str, str] = {}
-        match = next((a for a in mine if a["name"] == asmn), None)
-        if match:
-            for c in match.get("candidate_details", []):
-                cand_id = str(c.get("emp_id", "")).strip()
-                cand_name = str(c.get("name", "")).strip()
-                label = f"{cand_name} ({cand_id})" if cand_name and cand_id else (cand_name or cand_id)
-                if test_name:
+        def _compute():
+            seen: set[str] = set()
+            count = 0
+            if match:
+                for c in match.get("candidate_details", []):
+                    cand_id = str(c.get("emp_id", "")).strip()
+                    cand_name = str(c.get("name", "")).strip()
+                    label = f"{cand_name} ({cand_id})" if cand_name and cand_id else (cand_name or cand_id)
                     resp = _find_candidate_response(label, test_name, asmn)
                     if resp and resp.get("responses"):
-                        submitted_set.add(label)
+                        count += 1
                         seen.add(cand_id.casefold())
                         seen.add(cand_name.casefold())
-                        raw_ts = resp.get("submitted_at", "")
-                        if raw_ts and cand_id:
-                            submitted_at_map[cand_id.casefold()] = raw_ts
-        if match and test_name:
-            try:
-                from backend.repositories.test_repository import TestRepository
-                from backend.repositories.test_candidate_repository import TestCandidateRepository
-                a_id = match.get("assessment_id", "")
-                t_match = next((t for t in TestRepository().get_all() if t.get("assessment_id") == a_id and t.get("test_name") == test_name), None)
-                if t_match:
-                    for tc in TestCandidateRepository().get_all():
-                        if tc.get("test_id") == t_match["test_id"] and tc.get("status") == "Submitted":
-                            cid = str(tc.get("candidate_id", "")).strip()
-                            seen.add(cid.casefold())
-                            raw_ts = tc.get("submitted_at", "")
-                            if raw_ts:
-                                submitted_at_map[cid.casefold()] = raw_ts
-                            for c in match.get("candidate_details", []):
-                                if c.get("emp_id", "").strip().casefold() == cid.casefold():
-                                    lbl = f"{c['name']} ({c['emp_id']})"
-                                    submitted_set.add(lbl)
-            except Exception:
-                pass
-        if test_name and asmn:
+            if match and test_name:
+                try:
+                    from backend.repositories.test_repository import TestRepository
+                    from backend.repositories.test_candidate_repository import TestCandidateRepository
+                    a_id = match.get("assessment_id", "")
+                    t_match = next((t for t in TestRepository().get_all() if t.get("assessment_id") == a_id and t.get("test_name") == test_name), None)
+                    if t_match:
+                        for tc in TestCandidateRepository().get_all():
+                            if tc.get("test_id") == t_match["test_id"] and tc.get("status") == "Submitted":
+                                cid = str(tc.get("candidate_id", "")).strip()
+                                if cid.casefold() not in seen:
+                                    count += 1
+                                    seen.add(cid.casefold())
+                except Exception:
+                    pass
             try:
                 from backend.repositories.response_repository import ResponseRepository
                 for r in ResponseRepository().get_all():
@@ -7149,114 +7073,131 @@ class FacilitatorState(rx.State):
                             cid = str(r.get("candidate_id", "")).strip()
                             cname = str(r.get("candidate_name", "")).strip()
                             if cid.casefold() not in seen and cname.casefold() not in seen:
-                                lbl = f"{cname} ({cid})" if cname and cid else (cname or cid)
-                                submitted_set.add(lbl)
+                                count += 1
                                 seen.add(cid.casefold())
                                 seen.add(cname.casefold())
-                            raw_ts = r.get("submitted_at", "")
-                            if raw_ts and cid and cid.casefold() not in submitted_at_map:
-                                submitted_at_map[cid.casefold()] = raw_ts
             except Exception:
                 pass
+            return count
 
-        def _fmt_ts(raw: str) -> str:
-            """Format ISO timestamp to '23 Oct 2026, 10:30 AM'."""
-            if not raw:
-                return "-"
-            try:
-                # Strip timezone offset for simple parsing
-                clean = re.sub(r"[+-]\d{2}:\d{2}$", "", raw).replace("Z", "").strip()
-                from datetime import datetime
-                dt = datetime.fromisoformat(clean)
-                return dt.strftime("%-d %b %Y, %-I:%M %p")
-            except Exception:
-                try:
-                    from datetime import datetime
-                    clean2 = re.sub(r"[+-]\d{2}:\d{2}$", "", raw).replace("Z", "").strip()
-                    dt2 = datetime.strptime(clean2, "%Y-%m-%dT%H:%M:%S.%f")
-                    return dt2.strftime("%d %b %Y, %I:%M %p").lstrip("0")
-                except Exception:
-                    return raw[:16]
+        return await asyncio.to_thread(globals().get("_run_with_mysql_uow") or (lambda fn: fn()), _compute)
 
-        result = []
-        if match:
-            for idx, c in enumerate(match.get("candidate_details", [])):
-                cand_name = str(c.get("name", "")).strip()
-                cand_id = str(c.get("emp_id", "")).strip()
-                label = f"{cand_name} ({cand_id})" if cand_name and cand_id else (cand_name or cand_id)
-                is_submitted = label in submitted_set or cand_id.casefold() in seen or cand_name.casefold() in seen
-                status = "Submitted" if is_submitted else "Not Submitted"
-                display_name = cand_name if cand_name else cand_id
-                raw_ts = submitted_at_map.get(cand_id.casefold(), "")
-                submitted_on = _fmt_ts(raw_ts) if is_submitted else "-"
-                result.append({"sno": str(idx + 1), "name": display_name, "status": status, "submitted_on": submitted_on})
-        return result
+    @rx.var(cache=True)
+    async def eval_not_submitted_count(self) -> int:
+        """Number of candidates who have NOT submitted for the selected test."""
+        total = await self.eval_total_assigned_count
+        submitted = await self.eval_submitted_count
+        return max(0, total - submitted)
 
-    @rx.var
-    async def eval_submission_fraction(self) -> str:
-        """Returns 'X/Y' string for submitted/total counts (e.g. '2/2')."""
+    @rx.var(cache=True)
+    async def eval_candidate_submission_list(self) -> list[dict]:
+        """List of dicts {sno, name, status, submitted_on} for all assigned candidates for popup table."""
+        import re
         asmn = self.selected_assessment_name
         test_name = self.selected_evaluation_test or self.selected_test_name
         mine = await self.my_assessments
         match = next((a for a in mine if a["name"] == asmn), None)
-        total = len(match.get("candidate_details", [])) if match else 0
-        if match and test_name:
-            try:
-                from backend.repositories.test_repository import TestRepository
-                from backend.repositories.test_candidate_repository import TestCandidateRepository
-                a_id = match.get("assessment_id", "")
-                t_match = next((t for t in TestRepository().get_all() if t.get("assessment_id") == a_id and t.get("test_name") == test_name), None)
-                if t_match:
-                    assigned = [r for r in TestCandidateRepository().get_all() if r.get("test_id") == t_match["test_id"]]
-                    if assigned:
-                        total = len(assigned)
-            except Exception:
-                pass
-        seen: set[str] = set()
-        submitted = 0
-        if match:
-            for c in match.get("candidate_details", []):
-                cand_id = str(c.get("emp_id", "")).strip()
-                cand_name = str(c.get("name", "")).strip()
-                label = f"{cand_name} ({cand_id})" if cand_name and cand_id else (cand_name or cand_id)
-                resp = _find_candidate_response(label, test_name, asmn) if test_name else None
-                if resp and resp.get("responses"):
-                    submitted += 1
-                    seen.add(cand_id.casefold())
-                    seen.add(cand_name.casefold())
-        if match and test_name:
-            try:
-                from backend.repositories.test_repository import TestRepository
-                from backend.repositories.test_candidate_repository import TestCandidateRepository
-                a_id = match.get("assessment_id", "")
-                t_match = next((t for t in TestRepository().get_all() if t.get("assessment_id") == a_id and t.get("test_name") == test_name), None)
-                if t_match:
-                    for tc in TestCandidateRepository().get_all():
-                        if tc.get("test_id") == t_match["test_id"] and tc.get("status") == "Submitted":
-                            cid = str(tc.get("candidate_id", "")).strip()
-                            if cid.casefold() not in seen:
-                                submitted += 1
+
+        def _compute():
+            seen: set[str] = set()
+            submitted_set: set[str] = set()
+            submitted_at_map: dict[str, str] = {}
+            if match:
+                for c in match.get("candidate_details", []):
+                    cand_id = str(c.get("emp_id", "")).strip()
+                    cand_name = str(c.get("name", "")).strip()
+                    label = f"{cand_name} ({cand_id})" if cand_name and cand_id else (cand_name or cand_id)
+                    if test_name:
+                        resp = _find_candidate_response(label, test_name, asmn)
+                        if resp and resp.get("responses"):
+                            submitted_set.add(label)
+                            seen.add(cand_id.casefold())
+                            seen.add(cand_name.casefold())
+                            raw_ts = resp.get("submitted_at", "")
+                            if raw_ts and cand_id:
+                                submitted_at_map[cand_id.casefold()] = raw_ts
+            if match and test_name:
+                try:
+                    from backend.repositories.test_repository import TestRepository
+                    from backend.repositories.test_candidate_repository import TestCandidateRepository
+                    a_id = match.get("assessment_id", "")
+                    t_match = next((t for t in TestRepository().get_all() if t.get("assessment_id") == a_id and t.get("test_name") == test_name), None)
+                    if t_match:
+                        for tc in TestCandidateRepository().get_all():
+                            if tc.get("test_id") == t_match["test_id"] and tc.get("status") == "Submitted":
+                                cid = str(tc.get("candidate_id", "")).strip()
                                 seen.add(cid.casefold())
-            except Exception:
-                pass
-        try:
-            from backend.repositories.response_repository import ResponseRepository
-            for r in ResponseRepository().get_all():
-                if r.get("status") == "Submitted":
-                    if (asmn and test_name
-                            and str(r.get("assessment_name", "")).casefold() == asmn.casefold()
-                            and str(r.get("test_name", "")).casefold() == test_name.casefold()):
-                        cid = str(r.get("candidate_id", "")).strip()
-                        cname = str(r.get("candidate_name", "")).strip()
-                        if cid.casefold() not in seen and cname.casefold() not in seen:
-                            submitted += 1
-                            seen.add(cid.casefold())
-                            seen.add(cname.casefold())
-        except Exception:
-            pass
+                                raw_ts = tc.get("submitted_at", "")
+                                if raw_ts:
+                                    submitted_at_map[cid.casefold()] = raw_ts
+                                for c in match.get("candidate_details", []):
+                                    if c.get("emp_id", "").strip().casefold() == cid.casefold():
+                                        lbl = f"{c['name']} ({c['emp_id']})"
+                                        submitted_set.add(lbl)
+                except Exception:
+                    pass
+            if test_name and asmn:
+                try:
+                    from backend.repositories.response_repository import ResponseRepository
+                    for r in ResponseRepository().get_all():
+                        if r.get("status") == "Submitted":
+                            if (str(r.get("assessment_name", "")).casefold() == asmn.casefold()
+                                    and str(r.get("test_name", "")).casefold() == test_name.casefold()):
+                                cid = str(r.get("candidate_id", "")).strip()
+                                cname = str(r.get("candidate_name", "")).strip()
+                                if cid.casefold() not in seen and cname.casefold() not in seen:
+                                    lbl = f"{cname} ({cid})" if cname and cid else (cname or cid)
+                                    submitted_set.add(lbl)
+                                    seen.add(cid.casefold())
+                                    seen.add(cname.casefold())
+                                raw_ts = r.get("submitted_at", "")
+                                if raw_ts and cid and cid.casefold() not in submitted_at_map:
+                                    submitted_at_map[cid.casefold()] = raw_ts
+                except Exception:
+                    pass
+
+            def _fmt_ts(raw: str) -> str:
+                """Format ISO timestamp to '23 Oct 2026, 10:30 AM'."""
+                if not raw:
+                    return "-"
+                try:
+                    clean = re.sub(r"[+-]\d{2}:\d{2}$", "", raw).replace("Z", "").strip()
+                    from datetime import datetime
+                    dt = datetime.fromisoformat(clean)
+                    return dt.strftime("%-d %b %Y, %-I:%M %p")
+                except Exception:
+                    try:
+                        from datetime import datetime
+                        clean2 = re.sub(r"[+-]\d{2}:\d{2}$", "", raw).replace("Z", "").strip()
+                        dt2 = datetime.strptime(clean2, "%Y-%m-%dT%H:%M:%S.%f")
+                        return dt2.strftime("%d %b %Y, %I:%M %p").lstrip("0")
+                    except Exception:
+                        return raw[:16]
+
+            result = []
+            if match:
+                for idx, c in enumerate(match.get("candidate_details", [])):
+                    cand_name = str(c.get("name", "")).strip()
+                    cand_id = str(c.get("emp_id", "")).strip()
+                    label = f"{cand_name} ({cand_id})" if cand_name and cand_id else (cand_name or cand_id)
+                    is_submitted = label in submitted_set or cand_id.casefold() in seen or cand_name.casefold() in seen
+                    status = "Submitted" if is_submitted else "Not Submitted"
+                    display_name = cand_name if cand_name else cand_id
+                    raw_ts = submitted_at_map.get(cand_id.casefold(), "")
+                    submitted_on = _fmt_ts(raw_ts) if is_submitted else "-"
+                    result.append({"sno": str(idx + 1), "name": display_name, "status": status, "submitted_on": submitted_on})
+            return result
+
+        return await asyncio.to_thread(globals().get("_run_with_mysql_uow") or (lambda fn: fn()), _compute)
+
+    @rx.var(cache=True)
+    async def eval_submission_fraction(self) -> str:
+        """Returns 'X/Y' string for submitted/total counts (e.g. '2/2')."""
+        submitted = await self.eval_submitted_count
+        total = await self.eval_total_assigned_count
         return f"{submitted}/{total}"
 
-    @rx.var
+    @rx.var(cache=True)
     async def evaluation_status_summary(self) -> dict:
         from backend.services.evaluation_status_service import summarize_evaluation
         target = self.selected_evaluation_test or self.selected_test_name
@@ -7287,31 +7228,31 @@ class FacilitatorState(rx.State):
         summary = summarize_evaluation(aid, tid, ids, rows, candidate_id=selected, active=active)
         return {**summary, "test_completed_count": overall["completed"]}
 
-    @rx.var
+    @rx.var(cache=True)
     async def eval_status_label(self) -> str:
         return (await self.evaluation_status_summary)["status"]
 
-    @rx.var
+    @rx.var(cache=True)
     async def eval_status_color(self) -> str:
         return {"Completed": "#16A34A", "In Progress": "#D97706", "Unable to load": "#DC2626"}.get(
             await self.eval_status_label, "#64748B")
 
-    @rx.var
+    @rx.var(cache=True)
     async def eval_completed_count(self) -> int:
         return int((await self.evaluation_status_summary)["test_completed_count"])
 
-    @rx.var
+    @rx.var(cache=True)
     async def eval_pending_count(self) -> int:
         return max(0, await self.eval_submitted_count - await self.eval_completed_count)
 
-    @rx.var
+    @rx.var(cache=True)
     def active_response_candidate_label(self) -> str:
         """Modal title identifying the selected candidate and ID."""
         if self.is_all_candidates_evaluation and self.eval_files_selected_candidate:
             return self.eval_files_selected_candidate
         return self.selected_evaluation_candidate
 
-    @rx.var
+    @rx.var(cache=True)
     def active_candidate_responses_list(self) -> list[dict]:
         """Submitted responses of the selected candidate to show in response modal."""
         if self.is_all_candidates_evaluation and self.eval_files_selected_candidate:
@@ -7324,21 +7265,21 @@ class FacilitatorState(rx.State):
             return resp.get("responses", []) if resp else []
         return self.current_candidate_responses
 
-    @rx.var
+    @rx.var(cache=True)
     def active_response_has_submitted(self) -> bool:
         """True if the active modal candidate has submitted responses."""
         if self.is_all_candidates_evaluation and self.eval_files_selected_candidate:
             return bool(self.active_candidate_responses_list)
         return self.has_submitted_response
 
-    @rx.var
+    @rx.var(cache=True)
     def view_responses_disabled(self) -> bool:
         """Disable View Responses in All Candidates mode if no candidate is selected."""
         if self.is_all_candidates_evaluation:
             return not bool(self.eval_files_selected_candidate)
         return False
 
-    @rx.var
+    @rx.var(cache=True)
     def current_candidate_ai_score_display(self) -> str:
         """Show the saved score or a readable empty-state label."""
         if not self.selected_evaluation_candidate:
@@ -7347,7 +7288,7 @@ class FacilitatorState(rx.State):
             return "Not Completed"
         return self.real_ai_score_display
 
-    @rx.var
+    @rx.var(cache=True)
     def current_candidate_ai_percentage_display(self) -> str:
         """Show the saved percentage or a readable empty-state label."""
         if not self.selected_evaluation_candidate:
@@ -7356,14 +7297,14 @@ class FacilitatorState(rx.State):
             return "Not Completed"
         return self.real_ai_percentage_display
 
-    @rx.var
+    @rx.var(cache=True)
     def current_candidate_ai_eval_questions(self) -> list[dict]:
         """Returns real AI question breakdown if evaluated, else empty list."""
         if self.real_ai_eval_questions:
             return self.real_ai_eval_questions
         return []
 
-    @rx.var
+    @rx.var(cache=True)
     def current_candidate_ai_eval_date(self) -> str:
         """Returns the real AI evaluation date if available."""
         return self.real_ai_evaluation_date
@@ -7387,11 +7328,11 @@ class FacilitatorState(rx.State):
     def eval_batch_next_question(self):
         self.eval_batch_selected_question_index += 1
 
-    @rx.var
+    @rx.var(cache=True)
     async def eval_batch_responses_subtitle(self) -> str:
         return ""
 
-    @rx.var
+    @rx.var(cache=True)
     async def eval_batch_candidates_badge(self) -> str:
         mine = await self.my_assessments
         for a in mine:
@@ -7427,12 +7368,12 @@ class FacilitatorState(rx.State):
                 records.append({"candidate": c, "evaluation": saved})
         return records
 
-    @rx.var
+    @rx.var(cache=True)
     async def eval_batch_has_results(self) -> bool:
         records = await self._eval_batch_saved_records
         return len(records) > 0
 
-    @rx.var
+    @rx.var(cache=True)
     async def eval_batch_candidates_evaluated_count_str(self) -> str:
         mine = await self.my_assessments
         match = next((a for a in mine if a["name"] == self.selected_assessment_name), None)
@@ -7440,7 +7381,7 @@ class FacilitatorState(rx.State):
         records = await self._eval_batch_saved_records
         return f"{len(records)} / {total_cands}" if total_cands > 0 else f"{len(records)} / {len(records)}"
 
-    @rx.var
+    @rx.var(cache=True)
     async def eval_batch_questions_evaluated_count_str(self) -> str:
         records = await self._eval_batch_saved_records
         if records:
@@ -7450,14 +7391,14 @@ class FacilitatorState(rx.State):
             return f"{q_count} / {q_count}"
         return "0 / 0"
 
-    @rx.var
+    @rx.var(cache=True)
     async def eval_batch_status_str(self) -> str:
         records = await self._eval_batch_saved_records
         if records:
             return "Completed"
         return "Ready for Batch Eval"
 
-    @rx.var
+    @rx.var(cache=True)
     async def eval_batch_date_str(self) -> str:
         records = await self._eval_batch_saved_records
         if records:
@@ -7467,7 +7408,7 @@ class FacilitatorState(rx.State):
                     return d
         return ""
 
-    @rx.var
+    @rx.var(cache=True)
     async def eval_batch_candidate_rows(self) -> list[dict]:
         asmn = self.selected_assessment_name
         test_name = self.selected_evaluation_test or self.selected_test_name
@@ -7509,7 +7450,7 @@ class FacilitatorState(rx.State):
                 })
         return rows
 
-    @rx.var
+    @rx.var(cache=True)
     async def eval_batch_question_options(self) -> list[str]:
         records = await self._eval_batch_saved_records
         if not records:
@@ -7523,13 +7464,13 @@ class FacilitatorState(rx.State):
             options.append(label)
         return options if options else ["Q1"]
 
-    @rx.var
+    @rx.var(cache=True)
     async def eval_batch_selected_question_label(self) -> str:
         options = await self.eval_batch_question_options
         idx = max(0, min(self.eval_batch_selected_question_index, len(options) - 1))
         return options[idx] if options else "Q1"
 
-    @rx.var
+    @rx.var(cache=True)
     async def eval_batch_selected_question_max_marks(self) -> str:
         records = await self._eval_batch_saved_records
         if not records:
@@ -7543,7 +7484,7 @@ class FacilitatorState(rx.State):
             return f"(Max Marks: {max_m})"
         return "(Max Marks: 0)"
 
-    @rx.var
+    @rx.var(cache=True)
     async def eval_batch_selected_question_title(self) -> str:
         records = await self._eval_batch_saved_records
         options = await self.eval_batch_question_options
@@ -7564,7 +7505,7 @@ class FacilitatorState(rx.State):
                 return f"{label}. {text.strip()}"
         return f"{label}. Question Details"
 
-    @rx.var
+    @rx.var(cache=True)
     async def eval_batch_question_candidate_rows(self) -> list[dict]:
         records = await self._eval_batch_saved_records
         options = await self.eval_batch_question_options
@@ -7596,32 +7537,32 @@ class FacilitatorState(rx.State):
             })
         return rows
 
-    @rx.var
+    @rx.var(cache=True)
     def eval_qp_filename(self) -> str:
         qp = self.question_papers.get(self.selected_assessment_name, {}).get(self.selected_test_name, "")
         return qp if qp else "No question paper available"
 
-    @rx.var
+    @rx.var(cache=True)
     def has_eval_qp(self) -> bool:
         return self.has_current_test_qp
 
     # Manual Evaluation Navigation & Input computed vars
-    @rx.var
+    @rx.var(cache=True)
     def current_manual_question_obj(self) -> dict:
         resps = self.current_candidate_responses
         if 0 <= self.manual_eval_q_index < len(resps):
             return resps[self.manual_eval_q_index]
         return resps[0] if resps else {}
 
-    @rx.var
+    @rx.var(cache=True)
     def current_manual_question_text(self) -> str:
         return self.current_manual_question_obj.get("question", "")
 
-    @rx.var
+    @rx.var(cache=True)
     def current_manual_response_text(self) -> str:
         return self.current_manual_question_obj.get("response", "")
 
-    @rx.var
+    @rx.var(cache=True)
     def current_manual_question_max_marks(self) -> float:
         obj = self.current_manual_question_obj
         raw = obj.get("max_marks") or obj.get("marks") or 0
@@ -7630,12 +7571,12 @@ class FacilitatorState(rx.State):
         except (ValueError, TypeError):
             return 0.0
 
-    @rx.var
+    @rx.var(cache=True)
     def current_manual_mark_val(self) -> str:
         key = str(self.manual_eval_q_index)
         return self.manual_marks.get(key, "")
 
-    @rx.var
+    @rx.var(cache=True)
     def current_manual_justification_val(self) -> str:
         key = str(self.manual_eval_q_index)
         return self.manual_justifications.get(key, "")
@@ -8007,7 +7948,7 @@ class FacilitatorState(rx.State):
         else:
             self.show_ai_eval_modal = True
 
-    @rx.var
+    @rx.var(cache=True)
     async def candidate_test_status_data(self) -> dict:
         """Derive test completion status and counts for all candidates in the current assessment and test."""
         asmn = self.selected_assessment_name
@@ -8021,93 +7962,97 @@ class FacilitatorState(rx.State):
             return {"rows": [], "total": 0, "completed": 0, "not_completed": 0, "absent": 0, "incomplete_count": 0}
 
         cands = match.get("candidate_details", [])
-        from backend.repositories.test_candidate_repository import TestCandidateRepository
-        from backend.repositories.response_repository import ResponseRepository
-        from backend.repositories.test_repository import TestRepository
-
-        test_id = ""
         assessment_id = match.get("assessment_id") or match.get("id")
-        if assessment_id:
-            tests = TestRepository().get_by_assessment(assessment_id)
-            target_t = next((t for t in tests if (t.get("test_name") or t.get("name")) == test_name), None)
-            if target_t:
-                test_id = target_t.get("test_id", "")
 
-        tc_repo = TestCandidateRepository()
-        resp_repo = ResponseRepository()
-        all_resps = resp_repo.get_all()
+        def _compute():
+            from backend.repositories.test_candidate_repository import TestCandidateRepository
+            from backend.repositories.response_repository import ResponseRepository
+            from backend.repositories.test_repository import TestRepository
 
-        rows = []
-        completed_cnt = 0
-        not_completed_cnt = 0
-        absent_cnt = 0
+            test_id = ""
+            if assessment_id:
+                tests = TestRepository().get_by_assessment(assessment_id)
+                target_t = next((t for t in tests if (t.get("test_name") or t.get("name")) == test_name), None)
+                if target_t:
+                    test_id = target_t.get("test_id", "")
 
-        for i, c in enumerate(cands, 1):
-            cid = str(c.get("emp_id", "")).strip()
-            cname = str(c.get("name", "")).strip() or cid
+            tc_repo = TestCandidateRepository()
+            resp_repo = ResponseRepository()
+            all_resps = resp_repo.get_all()
 
-            tc = tc_repo.get(cid, test_id) if (cid and test_id) else None
-            tc_status = tc.get("status") if tc else None
+            rows = []
+            completed_cnt = 0
+            not_completed_cnt = 0
+            absent_cnt = 0
 
-            resp = next((r for r in all_resps if (r.get("candidate_id") == cid or str(r.get("candidate_name", "")).casefold() == cname.casefold()) and r.get("test_name") == test_name and str(r.get("assessment_name", "")).casefold() == asmn.casefold()), None)
+            for i, c in enumerate(cands, 1):
+                cid = str(c.get("emp_id", "")).strip()
+                cname = str(c.get("name", "")).strip() or cid
 
-            if tc_status == "Submitted" or (resp and resp.get("status") == "Submitted"):
-                st = "Completed"
-                completed_cnt += 1
-            elif tc_status == "Disqualified":
-                st = "Absent"
-                absent_cnt += 1
-            else:
-                st = "Not Completed"
-                not_completed_cnt += 1
+                tc = tc_repo.get(cid, test_id) if (cid and test_id) else None
+                tc_status = tc.get("status") if tc else None
 
-            rows.append({
-                "index": str(i),
-                "name": cname,
-                "status": st,
-            })
+                resp = next((r for r in all_resps if (r.get("candidate_id") == cid or str(r.get("candidate_name", "")).casefold() == cname.casefold()) and r.get("test_name") == test_name and str(r.get("assessment_name", "")).casefold() == asmn.casefold()), None)
 
-        total = len(cands)
-        return {
-            "rows": rows,
-            "total": total,
-            "completed": completed_cnt,
-            "not_completed": not_completed_cnt,
-            "absent": absent_cnt,
-            "incomplete_count": not_completed_cnt + absent_cnt,
-        }
+                if tc_status == "Submitted" or (resp and resp.get("status") == "Submitted"):
+                    st = "Completed"
+                    completed_cnt += 1
+                elif tc_status == "Disqualified":
+                    st = "Absent"
+                    absent_cnt += 1
+                else:
+                    st = "Not Completed"
+                    not_completed_cnt += 1
 
-    @rx.var
+                rows.append({
+                    "index": str(i),
+                    "name": cname,
+                    "status": st,
+                })
+
+            total = len(cands)
+            return {
+                "rows": rows,
+                "total": total,
+                "completed": completed_cnt,
+                "not_completed": not_completed_cnt,
+                "absent": absent_cnt,
+                "incomplete_count": not_completed_cnt + absent_cnt,
+            }
+
+        return await asyncio.to_thread(globals().get("_run_with_mysql_uow") or (lambda fn: fn()), _compute)
+
+    @rx.var(cache=True)
     async def candidate_test_status_rows(self) -> list[dict]:
         data = await self.candidate_test_status_data
         return data["rows"]
 
-    @rx.var
+    @rx.var(cache=True)
     async def candidate_test_status_total_str(self) -> str:
         data = await self.candidate_test_status_data
         return str(data["total"])
 
-    @rx.var
+    @rx.var(cache=True)
     async def candidate_test_status_completed_str(self) -> str:
         data = await self.candidate_test_status_data
         return str(data["completed"])
 
-    @rx.var
+    @rx.var(cache=True)
     async def candidate_test_status_not_completed_str(self) -> str:
         data = await self.candidate_test_status_data
         return str(data["not_completed"])
 
-    @rx.var
+    @rx.var(cache=True)
     async def candidate_test_status_absent_str(self) -> str:
         data = await self.candidate_test_status_data
         return str(data["absent"])
 
-    @rx.var
+    @rx.var(cache=True)
     async def candidate_test_status_has_incomplete(self) -> bool:
         data = await self.candidate_test_status_data
         return data["incomplete_count"] > 0
 
-    @rx.var
+    @rx.var(cache=True)
     async def candidate_test_status_incomplete_count_str(self) -> str:
         data = await self.candidate_test_status_data
         return str(data["incomplete_count"])
@@ -8220,66 +8165,70 @@ class FacilitatorState(rx.State):
             FacilitatorState.refresh_workspace_snapshot(),
         ]
 
-    @rx.var
+    @rx.var(cache=True)
     def review_eval_modal_title(self) -> str:
         method_str = "AI" if self.review_eval_method == "ai" else "Manual"
         test_str = self.selected_evaluation_test or self.selected_test_name or "Test"
         return f"Review Evaluation ({method_str}) — {test_str}"
 
-    @rx.var
+    @rx.var(cache=True)
     async def review_eval_candidate_options(self) -> list[str]:
         options = await self.evaluation_candidate_options
         return options if options else ["All Candidates"]
 
-    @rx.var
+    @rx.var(cache=True)
     async def _review_eval_questions_data(self) -> list[dict]:
         """Fetch all questions for current test."""
         asmn = self.selected_assessment_name
         test_name = self.selected_evaluation_test or self.selected_test_name
         if not asmn or not test_name:
             return []
-        from backend.repositories.test_repository import TestRepository
-        from backend.repositories.assessment_repository import AssessmentRepository
-        a = next((x for x in AssessmentRepository().get_all() if x["name"] == asmn), None)
-        if not a:
-            return []
-        tests = TestRepository().get_by_assessment(a["assessment_id"])
-        target_t = next((t for t in tests if (t.get("test_name") or t.get("name")) == test_name), None)
-        if target_t:
-            qp = target_t.get("question_paper_details", {})
-            qs = qp.get("questions", [])
-            if qs:
-                return qs
-        from backend.repositories.ai_evaluation_run_repository import AIEvaluationRunRepository
-        all_runs = AIEvaluationRunRepository().get_all()
-        test_id = next(
-            (item.get("test_id") for item in tests if item.get("test_name") == test_name),
-            "",
-        )
-        ai_run = next(
-            (r for r in all_runs
-             if test_id and r.get("assessment_id") == a.get("assessment_id")
-             and r.get("test_id") == test_id),
-            None,
-        )
-        if ai_run:
-            found_qs = []
-            seen = set()
-            for item in ai_run.get("questions", []):
-                rec = item.get("record", {})
-                q_no = rec.get("question_no", "")
-                if q_no and q_no not in seen:
-                    seen.add(q_no)
-                    found_qs.append({
-                        "Question No": q_no,
-                        "Question": rec.get("question", ""),
-                        "Marks": rec.get("max_marks", 2.0),
-                    })
-            if found_qs:
-                return sorted(found_qs, key=lambda q: self._question_number_sort_key(q.get("Question No", "")))
-        return []
 
-    @rx.var
+        def _compute():
+            from backend.repositories.test_repository import TestRepository
+            from backend.repositories.assessment_repository import AssessmentRepository
+            a = next((x for x in AssessmentRepository().get_all() if x["name"] == asmn), None)
+            if not a:
+                return []
+            tests = TestRepository().get_by_assessment(a["assessment_id"])
+            target_t = next((t for t in tests if (t.get("test_name") or t.get("name")) == test_name), None)
+            if target_t:
+                qp = target_t.get("question_paper_details", {})
+                qs = qp.get("questions", [])
+                if qs:
+                    return qs
+            from backend.repositories.ai_evaluation_run_repository import AIEvaluationRunRepository
+            all_runs = AIEvaluationRunRepository().get_all()
+            test_id = next(
+                (item.get("test_id") for item in tests if item.get("test_name") == test_name),
+                "",
+            )
+            ai_run = next(
+                (r for r in all_runs
+                 if test_id and r.get("assessment_id") == a.get("assessment_id")
+                 and r.get("test_id") == test_id),
+                None,
+            )
+            if ai_run:
+                found_qs = []
+                seen = set()
+                for item in ai_run.get("questions", []):
+                    rec = item.get("record", {})
+                    q_no = rec.get("question_no", "")
+                    if q_no and q_no not in seen:
+                        seen.add(q_no)
+                        found_qs.append({
+                            "Question No": q_no,
+                            "Question": rec.get("question", ""),
+                            "Marks": rec.get("max_marks", 2.0),
+                        })
+                if found_qs:
+                    return sorted(found_qs, key=lambda q: FacilitatorState._question_number_sort_key(q.get("Question No", "")))
+            return []
+
+        return await asyncio.to_thread(globals().get("_run_with_mysql_uow") or (lambda fn: fn()), _compute)
+
+    @rx.var(cache=True)
     async def review_eval_question_options(self) -> list[str]:
         qs = await self._review_eval_questions_data
         if not qs:
@@ -8291,13 +8240,13 @@ class FacilitatorState(rx.State):
             opts.append(label)
         return opts if opts else ["Q1"]
 
-    @rx.var
+    @rx.var(cache=True)
     async def review_eval_selected_question_label(self) -> str:
         options = await self.review_eval_question_options
         idx = max(0, min(self.review_eval_selected_question_index, len(options) - 1))
         return options[idx] if options else "Q1"
 
-    @rx.var
+    @rx.var(cache=True)
     async def review_eval_question_text(self) -> str:
         qs = await self._review_eval_questions_data
         options = await self.review_eval_question_options
@@ -8311,7 +8260,7 @@ class FacilitatorState(rx.State):
             return f"{label}. {q_text}" if q_text else f"{label}. Question Details"
         return f"{label}. Question Details"
 
-    @rx.var
+    @rx.var(cache=True)
     async def review_eval_selected_question_max_marks(self) -> float:
         qs = await self._review_eval_questions_data
         idx = max(0, min(self.review_eval_selected_question_index, len(qs) - 1))
@@ -8323,13 +8272,13 @@ class FacilitatorState(rx.State):
                 return 0.0
         return 0.0
 
-    @rx.var
+    @rx.var(cache=True)
     async def review_eval_max_marks_label(self) -> str:
         max_m = await self.review_eval_selected_question_max_marks
         disp = int(max_m) if max_m == int(max_m) else max_m
         return f"Marks (Out of {disp})"
 
-    @rx.var
+    @rx.var(cache=True)
     async def review_eval_candidate_rows(self) -> list[dict]:
         asmn = self.selected_assessment_name
         test_name = self.selected_evaluation_test or self.selected_test_name
@@ -8353,71 +8302,95 @@ class FacilitatorState(rx.State):
         max_m_str = str(int(max_m) if max_m == int(max_m) else max_m)
 
         method = self.review_eval_method
-        from backend.repositories.ai_evaluation_run_repository import AIEvaluationRunRepository
-        from backend.repositories.manual_evaluation_repository import ManualEvaluationRepository
-        from backend.services.candidate_response_service import get_latest_candidate_response
+        real_ai_results = dict(self.real_ai_results_per_candidate)
+        eval_results = dict(self.assessment_evaluation_results)
+        marks_edits = dict(self.review_marks_edits)
+        just_edits = dict(self.review_justification_edits)
+        rem_edits = dict(self.review_remarks_edits)
 
-        ai_run = None
-        if method == "ai":
-            all_runs = AIEvaluationRunRepository().get_all()
-            test_id = next(
-                (item.get("test_id") for item in match.get("test_items", [])
-                 if item.get("name") == test_name),
-                "",
-            )
-            ai_run = next(
-                (r for r in all_runs
-                 if test_id and r.get("assessment_id") == match.get("assessment_id")
-                 and r.get("test_id") == test_id),
-                None,
-            )
+        def _compute():
+            from backend.repositories.ai_evaluation_run_repository import AIEvaluationRunRepository
+            from backend.repositories.manual_evaluation_repository import ManualEvaluationRepository
+            from backend.services.candidate_response_service import get_latest_candidate_response
 
-        rows = []
-        for i, c in enumerate(cands, 1):
-            cid = str(c.get("emp_id", "")).strip()
-            cname = str(c.get("name", "")).strip() or cid
-            cand_label = f"{cname} ({cid})" if cid else cname
-            key = f"{method}:{test_name}:{cid}:{q_label}"
-
-            # Response
-            resp_obj = get_latest_candidate_response(candidate_id=cid, candidate_name=cname, assessment_name=asmn, test_name=test_name)
-            cand_resps = resp_obj.get("responses", []) if resp_obj else []
-            match_resp = next((r for r in cand_resps if (str(r.get("q_no", "")).upper() == q_label.upper() or f"Q{r.get('q_no', '')}".upper() == q_label.upper())), {})
-            cand_ans = str(match_resp.get("response", "") or "")
-
-            awarded = ""
-            justification = ""
-            has_evaluation = False
-
+            ai_run = None
             if method == "ai":
-                if ai_run:
-                    q_item = next((q for q in ai_run.get("questions", []) if q.get("record", {}).get("candidate_id") == cid and (str(q.get("record", {}).get("question_no", "")).upper() == q_label.upper() or f"Q{q.get('record', {}).get('question_no', '')}".upper() == q_label.upper())), None)
-                    if q_item:
-                        result = q_item.get("result")
-                        if result is None and q_item.get("status") not in ("pending", "evaluating", "failed"):
-                            raise ValueError(
-                                "A finalized AI question is missing its saved result; preserve the run and contact an administrator."
-                            )
-                        if result is not None and not isinstance(result, dict):
-                            raise ValueError(
-                                "A saved AI question result is invalid; preserve the run and contact an administrator."
-                            )
-                        if isinstance(result, dict):
-                            raw_awarded = result.get("awarded_marks")
-                            if raw_awarded is not None:
-                                try:
-                                    aw_flt = float(raw_awarded)
-                                    awarded = str(int(aw_flt) if aw_flt == int(aw_flt) else aw_flt)
-                                    has_evaluation = True
-                                except (TypeError, ValueError):
-                                    awarded = str(raw_awarded)
-                            justification = str(result.get("justification", "") or "")
-                if not has_evaluation:
-                    saved_ai = _saved_evaluation(self.real_ai_results_per_candidate, cand_label, asmn, test_name) or _saved_evaluation(self.assessment_evaluation_results, cand_label, asmn, test_name)
-                    if saved_ai:
-                        for sq in saved_ai.get("questions", []):
+                all_runs = AIEvaluationRunRepository().get_all()
+                test_id = next(
+                    (item.get("test_id") for item in match.get("test_items", [])
+                     if item.get("name") == test_name),
+                    "",
+                )
+                ai_run = next(
+                    (r for r in all_runs
+                     if test_id and r.get("assessment_id") == match.get("assessment_id")
+                     and r.get("test_id") == test_id),
+                    None,
+                )
+
+            rows = []
+            for i, c in enumerate(cands, 1):
+                cid = str(c.get("emp_id", "")).strip()
+                cname = str(c.get("name", "")).strip() or cid
+                cand_label = f"{cname} ({cid})" if cid else cname
+                key = f"{method}:{test_name}:{cid}:{q_label}"
+
+                resp_obj = get_latest_candidate_response(candidate_id=cid, candidate_name=cname, assessment_name=asmn, test_name=test_name)
+                cand_resps = resp_obj.get("responses", []) if resp_obj else []
+                match_resp = next((r for r in cand_resps if (str(r.get("q_no", "")).upper() == q_label.upper() or f"Q{r.get('q_no', '')}".upper() == q_label.upper())), {})
+                cand_ans = str(match_resp.get("response", "") or "")
+
+                awarded = ""
+                justification = ""
+                has_evaluation = False
+
+                if method == "ai":
+                    if ai_run:
+                        q_item = next((q for q in ai_run.get("questions", []) if q.get("record", {}).get("candidate_id") == cid and (str(q.get("record", {}).get("question_no", "")).upper() == q_label.upper() or f"Q{q.get('record', {}).get('question_no', '')}".upper() == q_label.upper())), None)
+                        if q_item:
+                            result = q_item.get("result")
+                            if result is None and q_item.get("status") not in ("pending", "evaluating", "failed"):
+                                raise ValueError(
+                                    "A finalized AI question is missing its saved result; preserve the run and contact an administrator."
+                                )
+                            if result is not None and not isinstance(result, dict):
+                                raise ValueError(
+                                    "A saved AI question result is invalid; preserve the run and contact an administrator."
+                                )
+                            if isinstance(result, dict):
+                                raw_awarded = result.get("awarded_marks")
+                                if raw_awarded is not None:
+                                    try:
+                                        aw_flt = float(raw_awarded)
+                                        awarded = str(int(aw_flt) if aw_flt == int(aw_flt) else aw_flt)
+                                        has_evaluation = True
+                                    except (TypeError, ValueError):
+                                        awarded = str(raw_awarded)
+                                justification = str(result.get("justification", "") or "")
+                    if not has_evaluation:
+                        saved_ai = _saved_evaluation(real_ai_results, cand_label, asmn, test_name) or _saved_evaluation(eval_results, cand_label, asmn, test_name)
+                        if saved_ai:
+                            for sq in saved_ai.get("questions", []):
+                                if str(sq.get("q_no", "")).upper() == q_label.upper() or f"Q{sq.get('q_no', '')}".upper() == q_label.upper():
+                                    raw_aw = sq.get("ai_score") or sq.get("awarded_marks")
+                                    if raw_aw is not None and str(raw_aw).strip() not in ("", "—"):
+                                        try:
+                                            aw_flt = float(raw_aw)
+                                            awarded = str(int(aw_flt) if aw_flt == int(aw_flt) else aw_flt)
+                                            has_evaluation = True
+                                        except Exception:
+                                            awarded = str(raw_aw)
+                                    justification = str(sq.get("justification", "") or "")
+                                    break
+                else:
+                    manual_saved = _saved_evaluation(eval_results, cand_label, asmn, test_name)
+                    if not manual_saved:
+                        man_repo = ManualEvaluationRepository()
+                        manual_saved = man_repo.get_by_key(candidate_id=cid, assessment_name=asmn, test_name=test_name)
+                    if manual_saved:
+                        for sq in manual_saved.get("questions", []):
                             if str(sq.get("q_no", "")).upper() == q_label.upper() or f"Q{sq.get('q_no', '')}".upper() == q_label.upper():
-                                raw_aw = sq.get("ai_score") or sq.get("awarded_marks")
+                                raw_aw = sq.get("ai_score") or sq.get("awarded_marks") or sq.get("marks_obtained")
                                 if raw_aw is not None and str(raw_aw).strip() not in ("", "—"):
                                     try:
                                         aw_flt = float(raw_aw)
@@ -8427,62 +8400,46 @@ class FacilitatorState(rx.State):
                                         awarded = str(raw_aw)
                                 justification = str(sq.get("justification", "") or "")
                                 break
-            else:
-                manual_saved = _saved_evaluation(self.assessment_evaluation_results, cand_label, asmn, test_name)
-                if not manual_saved:
-                    man_repo = ManualEvaluationRepository()
-                    manual_saved = man_repo.get_by_key(candidate_id=cid, assessment_name=asmn, test_name=test_name)
-                if manual_saved:
-                    for sq in manual_saved.get("questions", []):
-                        if str(sq.get("q_no", "")).upper() == q_label.upper() or f"Q{sq.get('q_no', '')}".upper() == q_label.upper():
-                            raw_aw = sq.get("ai_score") or sq.get("awarded_marks") or sq.get("marks_obtained")
-                            if raw_aw is not None and str(raw_aw).strip() not in ("", "—"):
-                                try:
-                                    aw_flt = float(raw_aw)
-                                    awarded = str(int(aw_flt) if aw_flt == int(aw_flt) else aw_flt)
-                                    has_evaluation = True
-                                except Exception:
-                                    awarded = str(raw_aw)
-                            justification = str(sq.get("justification", "") or "")
-                            break
 
-            if key in self.review_marks_edits:
-                awarded = self.review_marks_edits[key]
-                has_evaluation = True
-            if key in self.review_justification_edits:
-                justification = self.review_justification_edits[key]
-                has_evaluation = True
-            remarks = self.review_remarks_edits.get(key, "")
+                if key in marks_edits:
+                    awarded = marks_edits[key]
+                    has_evaluation = True
+                if key in just_edits:
+                    justification = just_edits[key]
+                    has_evaluation = True
+                remarks = rem_edits.get(key, "")
 
-            score_str = "—"
-            if awarded and awarded.strip() not in ("", "—"):
-                try:
-                    aw_val = float(awarded)
-                    if max_m > 0:
-                        pct = round((aw_val / max_m) * 100)
-                        score_str = f"{int(pct)}%"
-                    else:
-                        score_str = "0%"
-                except Exception:
-                    score_str = "—"
+                score_str = "—"
+                if awarded and awarded.strip() not in ("", "—"):
+                    try:
+                        aw_val = float(awarded)
+                        if max_m > 0:
+                            pct = round((aw_val / max_m) * 100)
+                            score_str = f"{int(pct)}%"
+                        else:
+                            score_str = "0%"
+                    except Exception:
+                        score_str = "—"
 
-            rows.append({
-                "index": str(i),
-                "key": key,
-                "cid": cid,
-                "name": cname,
-                "response": cand_ans if cand_ans else "—",
-                "marks": awarded,
-                "max_marks": max_m_str,
-                "score": score_str,
-                "justification": justification,
-                "remarks": remarks,
-                "has_evaluation": has_evaluation,
-            })
+                rows.append({
+                    "index": str(i),
+                    "key": key,
+                    "cid": cid,
+                    "name": cname,
+                    "response": cand_ans if cand_ans else "—",
+                    "marks": awarded,
+                    "max_marks": max_m_str,
+                    "score": score_str,
+                    "justification": justification,
+                    "remarks": remarks,
+                    "has_evaluation": has_evaluation,
+                })
 
-        return rows
+            return rows
 
-    @rx.var
+        return await asyncio.to_thread(globals().get("_run_with_mysql_uow") or (lambda fn: fn()), _compute)
+
+    @rx.var(cache=True)
     async def review_eval_has_results(self) -> bool:
         rows = await self.review_eval_candidate_rows
         for r in rows:

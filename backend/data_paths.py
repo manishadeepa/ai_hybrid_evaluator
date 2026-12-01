@@ -11,6 +11,7 @@ from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATA_DIR = PROJECT_ROOT / "backend" / "data"
+CONFIG_DIR = PROJECT_ROOT / "backend" / "config"
 DATA_LOCATION_FILE = PROJECT_ROOT / "backend" / "data_location.json"
 STABLE_DATA_FILES = {"database_configurations.json"}
 STABLE_DATA_DIRECTORIES = {"db_ca_certs", ".storage_migrations"}

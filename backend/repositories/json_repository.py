@@ -13,6 +13,7 @@ from backend.data_paths import get_active_data_dir, STABLE_DATA_FILES
 
 
 _READ_SCOPE = ContextVar("json_repository_read_scope", default=None)
+_MISSING = object()
 
 
 @contextmanager
@@ -54,7 +55,9 @@ def _mysql_target(file_path: str | Path):
 
 def read_json_document(file_path: str | Path, default=None):
     """Read an arbitrary JSON value from active MySQL storage or its JSON folder."""
-    from backend.services.assessment_service import _PERSISTENCE_LOCK
+    path, store, key = _mysql_target(file_path)
+    if store is not None:
+        return store.get_document(key, deepcopy(default))
     with _repository_lock(file_path):
         path, store, key = _mysql_target(file_path)
         if store is not None:
@@ -70,7 +73,9 @@ def read_json_document(file_path: str | Path, default=None):
 
 def json_document_exists(file_path: str | Path) -> bool:
     """Check for a JSON document without creating a missing folder-backed file."""
-    from backend.services.assessment_service import _PERSISTENCE_LOCK
+    path, store, key = _mysql_target(file_path)
+    if store is not None:
+        return store.has_document(key)
     with _repository_lock(file_path):
         path, store, key = _mysql_target(file_path)
         return store.has_document(key) if store is not None else path.exists()
@@ -124,7 +129,8 @@ class JSONRepository:
 
     def _ensure_file_exists(self) -> None:
         """Initialize once, serialized with writes and storage migration."""
-        from backend.services.assessment_service import _PERSISTENCE_LOCK
+        if self._active_mysql_store() is not None:
+            return
         with _repository_lock(self.file_path):
             if self._active_mysql_store() is not None:
                 return
@@ -138,9 +144,9 @@ class JSONRepository:
         store = self._active_mysql_store()
         if store is not None:
             key = self._document_key(self._resolved_path())
-            if not store.has_document(key):
+            data = store.get_document(key, default=_MISSING)
+            if data is _MISSING:
                 return []
-            data = store.get_document(key)
             if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
                 raise ValueError(f"Invalid MySQL application data: {self.file_path.name}")
             return data

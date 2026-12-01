@@ -450,7 +450,7 @@ class CandidateState(rx.State):
             "marked_for_review": list(self.marked_for_review),
         }
 
-    @rx.var
+    @rx.var(cache=True)
     def current_question(self) -> dict:
         qs = self.questions
         if not qs:
@@ -460,7 +460,7 @@ class CandidateState(rx.State):
             return qs[idx]
         return qs[0]
 
-    @rx.var
+    @rx.var(cache=True)
     def current_question_number(self) -> int:
         """Stable original question ID used for saving and evaluation."""
         questions = self.questions
@@ -468,34 +468,34 @@ class CandidateState(rx.State):
             return questions[self.current_question_index]["id"]
         return self.current_question_index + 1
 
-    @rx.var
+    @rx.var(cache=True)
     def current_question_display_number(self) -> int:
         """Sequential 1-based number shown to the candidate after shuffling."""
         return self.current_question_index + 1
 
-    @rx.var
+    @rx.var(cache=True)
     def total_questions(self) -> int:
         return len(self.questions)
 
-    @rx.var
+    @rx.var(cache=True)
     def current_original_question_id(self) -> str:
         """UI alias for the original ID in the persisted shuffled snapshot."""
         return str(self.current_question_number)
 
-    @rx.var
+    @rx.var(cache=True)
     def current_answer_text(self) -> str:
         # Key by ORIGINAL question id (survives shuffle)
         qid_str = self.current_original_question_id
         return self.answers.get(qid_str, "")
 
-    @rx.var
+    @rx.var(cache=True)
     def current_word_count(self) -> int:
         text = _strip_html(self.current_answer_text)
         if not text:
             return 0
         return len(text.split())
 
-    @rx.var
+    @rx.var(cache=True)
     def is_current_marked(self) -> bool:
         # marked_for_review stores original question ids
         try:
@@ -504,7 +504,7 @@ class CandidateState(rx.State):
             orig_id = self.current_question_number
         return (orig_id in self.marked_for_review) or (self.current_original_question_id in self.marked_for_review)
 
-    @rx.var
+    @rx.var(cache=True)
     def answered_count(self) -> int:
         # Iterate original questions (answers are keyed by original id)
         count = 0
@@ -519,15 +519,15 @@ class CandidateState(rx.State):
                     count += 1
         return count
 
-    @rx.var
+    @rx.var(cache=True)
     def unanswered_count(self) -> int:
         return self.total_questions - self.answered_count
 
-    @rx.var
+    @rx.var(cache=True)
     def marked_count(self) -> int:
         return len(self.marked_for_review)
 
-    @rx.var
+    @rx.var(cache=True)
     def current_guidelines(self) -> list[str]:
         q = self.current_question
         return q.get("guidelines", [
@@ -538,34 +538,34 @@ class CandidateState(rx.State):
 
     # current_question_type is defined after nav_questions to use current_question var
 
-    @rx.var
+    @rx.var(cache=True)
     def current_mcq_answer(self) -> str:
         """Returns the selected option letter (e.g. 'A') for the current MCQ question.
         Keyed by ORIGINAL question id."""
         qid_str = self.current_original_question_id
         return self.mcq_answers.get(qid_str, "")
 
-    @rx.var
+    @rx.var(cache=True)
     def current_option_a(self) -> str:
         q = self.current_question
         return str(q.get("options", {}).get("A", "")) if q else ""
 
-    @rx.var
+    @rx.var(cache=True)
     def current_option_b(self) -> str:
         q = self.current_question
         return str(q.get("options", {}).get("B", "")) if q else ""
 
-    @rx.var
+    @rx.var(cache=True)
     def current_option_c(self) -> str:
         q = self.current_question
         return str(q.get("options", {}).get("C", "")) if q else ""
 
-    @rx.var
+    @rx.var(cache=True)
     def current_option_d(self) -> str:
         q = self.current_question
         return str(q.get("options", {}).get("D", "")) if q else ""
 
-    @rx.var
+    @rx.var(cache=True)
     def current_mcq_selected_display(self) -> str:
         """Returns formatted string like 'A. Quality Function Deployment (QFD)' for selected option."""
         letter = self.current_mcq_answer
@@ -578,7 +578,7 @@ class CandidateState(rx.State):
         return f"{letter}.  {clean_text}" if clean_text else (f"{letter}.  {raw_text}" if raw_text else letter)
 
     # Ã¢â€â‚¬Ã¢â€â‚¬ Question Navigation Computed Vars Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
-    @rx.var
+    @rx.var(cache=True)
     def nav_questions(self) -> list[dict]:
         """All uploaded questions for the navigation panel Ã¢â‚¬â€ no type filtering."""
         items = []
@@ -619,30 +619,30 @@ class CandidateState(rx.State):
             })
         return items
 
-    @rx.var
+    @rx.var(cache=True)
     def total_nav_count(self) -> int:
         return len(self.questions)
 
-    @rx.var
+    @rx.var(cache=True)
     def objective_nav_count(self) -> int:
         return sum(1 for q in self.questions if q.get("question_type") == "Objective")
 
-    @rx.var
+    @rx.var(cache=True)
     def subjective_nav_count(self) -> int:
         return sum(1 for q in self.questions if q.get("question_type") == "Subjective")
 
-    @rx.var
+    @rx.var(cache=True)
     def current_question_type(self) -> str:
         """Returns 'Objective' or 'Subjective' for the currently displayed (shuffled) question."""
         q = self.current_question
         return str(q.get("question_type", "Subjective")) if q else "Subjective"
 
-    @rx.var
+    @rx.var(cache=True)
     def active_test_key(self) -> str:
         """Composite key for test lookup."""
         return f"{self.active_assessment_name}__{self.active_test_name}"
 
-    @rx.var
+    @rx.var(cache=True)
     def display_test_name(self) -> str:
         """Dynamically return the active test name, replacing any legacy 'Test 1' with the assessment's configured test."""
         name = self.active_test_name
@@ -660,12 +660,12 @@ class CandidateState(rx.State):
             pass
         return "Formative 1"
 
-    @rx.var
+    @rx.var(cache=True)
     def is_disqualified(self) -> bool:
         """True when the current test session was terminated for violations."""
         return self.active_test_name in self.disqualified_tests.get(self.active_assessment_name, {})
 
-    @rx.var
+    @rx.var(cache=True)
     def is_last_question(self) -> bool:
         """True when the candidate is on the final question."""
         return self.current_question_index >= len(self.questions) - 1
@@ -677,23 +677,23 @@ class CandidateState(rx.State):
 
 
     # ── Question metadata computed vars (CO / LO / RBT / Marks) ───────────────
-    @rx.var
+    @rx.var(cache=True)
     def current_question_marks(self) -> str:
         q = self.current_question
         v = q.get("marks", "") if q else ""
         return str(v) if v != "" else ""
 
-    @rx.var
+    @rx.var(cache=True)
     def current_question_co(self) -> str:
         q = self.current_question
         return str(q.get("co", "")) if q else ""
 
-    @rx.var
+    @rx.var(cache=True)
     def current_question_lo(self) -> str:
         q = self.current_question
         return str(q.get("lo", "")) if q else ""
 
-    @rx.var
+    @rx.var(cache=True)
     def current_question_rbt(self) -> str:
         q = self.current_question
         return str(q.get("rbt_level", "")) if q else ""
@@ -2498,7 +2498,7 @@ class CandidateState(rx.State):
         if val.strip():
             self.candidate_feedback_error = ""
 
-    @rx.var
+    @rx.var(cache=True)
     def candidate_feedback_avg_score(self) -> float:
         ratings = [
             q.get("rating", 0)
@@ -2509,12 +2509,12 @@ class CandidateState(rx.State):
             return 0.0
         return round(sum(ratings) / len(ratings), 1)
 
-    @rx.var
+    @rx.var(cache=True)
     def candidate_feedback_avg_score_str(self) -> str:
         avg = self.candidate_feedback_avg_score
         return f"{avg:.1f} / 5"
 
-    @rx.var
+    @rx.var(cache=True)
     def candidate_feedback_avg_stars_count(self) -> int:
         return round(self.candidate_feedback_avg_score)
 

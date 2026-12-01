@@ -3,13 +3,14 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
-from threading import local
+from threading import BoundedSemaphore, local
 
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 
 _LOCAL = local()
+_READ_POOL_GUARD = BoundedSemaphore(6)
 LOCK_TIMEOUT_SECONDS = 15
 
 
@@ -244,8 +245,55 @@ def mysql_unit_of_work(store, *, timeout=LOCK_TIMEOUT_SECONDS):
 
 
 @contextmanager
+def mysql_read_scope(store):
+    """Reuse one read-only MySQL connection across reads without acquiring GET_LOCK."""
+    if store is None or store.engine.dialect.name != "mysql":
+        yield None
+        return
+
+    previous = getattr(_LOCAL, "binding", None)
+    if previous is not None and previous.engine is store.engine:
+        if previous.failed:
+            raise ValueError(
+                "The database operation was rolled back "
+                "after an earlier failure."
+            )
+        yield previous.connection
+        return
+
+    prev_read = getattr(_LOCAL, "read_binding", None)
+    if prev_read is not None and prev_read.engine is store.engine:
+        yield prev_read.connection
+        return
+
+    with _READ_POOL_GUARD:
+        connection = store.engine.connect()
+        try:
+            store.ensure_schema()
+            _LOCAL.read_binding = _Binding(store.engine, connection)
+            yield connection
+        finally:
+            _LOCAL.read_binding = prev_read
+            connection.close()
+
+
+@contextmanager
 def document_connection(store, *, write=False):
-    """Bind every read/write to the session that owns the MySQL lock."""
+    """Bind writes to the locked UoW; run pure reads without global GET_LOCK when outside a UoW."""
+    if not write:
+        if store.engine.dialect.name != "mysql":
+            with store.engine.connect() as fallback:
+                yield fallback
+            return
+        with mysql_read_scope(store) as connection:
+            if connection.invalidated or connection.closed:
+                mark_failed()
+                raise ValueError(
+                    "The locked database connection "
+                    "is no longer available."
+                )
+            yield connection
+        return
 
     with mysql_unit_of_work(store) as connection:
 

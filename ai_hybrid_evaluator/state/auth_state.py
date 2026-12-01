@@ -3,6 +3,7 @@ Auth state — holds form values and drives sign in / sign up.
 Calls into services/mock_api.py so the mock logic stays out of the UI layer.
 """
 
+import asyncio
 import re
 import reflex as rx
 from backend.services.mock_api import mock_login, mock_signup, change_admin_password, EMAIL_REGEX
@@ -96,7 +97,7 @@ class AuthState(rx.State):
     def toggle_chpwd_confirm(self):
         self.show_chpwd_confirm = not self.show_chpwd_confirm
 
-    @rx.var
+    @rx.var(cache=True)
     def admin_avatar_initial(self) -> str:
         name = self.admin_name.strip()
         if name:
@@ -303,7 +304,9 @@ class AuthState(rx.State):
 
         # JSON repository is the current source of truth for facilitator accounts.
         try:
-            facilitators = FacilitatorRepository().get_all()
+            facilitators = await asyncio.to_thread(
+                lambda: FacilitatorRepository().get_all()
+            )
         except (ValueError, OSError):
             self.facilitator_signin_error = (
                 "Unable to load facilitator accounts. Please contact your administrator."

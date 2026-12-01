@@ -317,32 +317,36 @@ def _role_card(
                     min_height="52px",
                 ),
 
-                # Full-Width Button with Arrow
-                rx.button(
-                    rx.hstack(
-                        rx.text(button_label, font_family=FONT_BODY, font_weight="600", font_size="0.925rem"),
-                        rx.icon("arrow-right", size=16),
-                        spacing="2",
-                        align_items="center",
-                        justify_content="center",
+                # Full-Width Button with Arrow (client-side link for instant navigation)
+                rx.link(
+                    rx.button(
+                        rx.hstack(
+                            rx.text(button_label, font_family=FONT_BODY, font_weight="600", font_size="0.925rem"),
+                            rx.icon("arrow-right", size=16),
+                            spacing="2",
+                            align_items="center",
+                            justify_content="center",
+                            width="100%",
+                        ),
+                        background=button_color,
+                        color="#FFFFFF",
                         width="100%",
+                        height="46px",
+                        border_radius="12px",
+                        border="none",
+                        cursor="pointer",
+                        box_shadow=f"0 4px 14px {button_shadow_color}",
+                        transition="all 0.18s ease-in-out",
+                        _hover={
+                            "background": button_hover_color,
+                            "transform": "translateY(-1px)",
+                            "box_shadow": f"0 6px 18px {button_shadow_color}",
+                        },
+                        _active={"transform": "translateY(0)"},
                     ),
-                    on_click=rx.redirect(target_route),
-                    background=button_color,
-                    color="#FFFFFF",
+                    href=target_route,
                     width="100%",
-                    height="46px",
-                    border_radius="12px",
-                    border="none",
-                    cursor="pointer",
-                    box_shadow=f"0 4px 14px {button_shadow_color}",
-                    transition="all 0.18s ease-in-out",
-                    _hover={
-                        "background": button_hover_color,
-                        "transform": "translateY(-1px)",
-                        "box_shadow": f"0 6px 18px {button_shadow_color}",
-                    },
-                    _active={"transform": "translateY(0)"},
+                    underline="none",
                 ),
 
                 spacing="3",

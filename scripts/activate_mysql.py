@@ -12,10 +12,9 @@ from datetime import datetime, timezone
 
 import pymysql
 
-from backend.data_paths import DEFAULT_DATA_DIR
-from backend.database.mysql_json_store import invalidate_mysql_store_cache
+from backend.database.mysql_json_store import invalidate_mysql_store_cache, CONFIGURATION_FILE
 
-config_file = DEFAULT_DATA_DIR / "database_configurations.json"
+config_file = CONFIGURATION_FILE
 
 host = input("MySQL server IP: ").strip()
 username = input("MySQL username: ").strip()
