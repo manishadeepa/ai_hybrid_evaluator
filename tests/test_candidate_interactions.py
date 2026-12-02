@@ -186,20 +186,12 @@ class CandidateInteractionTests(unittest.IsolatedAsyncioTestCase):
                 return fixed_now if tz is not None else fixed_now.replace(tzinfo=None)
 
         # 90-minute test -> 01:30:00
-        self.service.repository.update_by_id(
-            "assessment_id",
+        self.service.update_test(
             self.aid,
-            {
-                "test_dates": {"Formative 1": "2026-12-02"},
-                "test_timings": {"Formative 1": {"start_time": "10:00", "end_time": "11:30"}},
-            },
-        )
-        self.service.tests.repository.update_by_id(
-            "test_id",
             self.tid,
-            {"test_date": "2026-12-02", "start_time": "10:00", "end_time": "11:30"},
+            {"date": "2026-12-02", "start_time": "10:00", "end_time": "11:30"},
         )
-        with patch.object(module, "datetime", FixedDateTime):
+        with patch.object(module, "datetime", FixedDateTime), patch.object(module, "TestService", return_value=self.service.tests):
             await self.start()
             self.assertTrue(self.state.has_timer)
             self.assertEqual(self.state.total_time_seconds, 5400)
@@ -212,18 +204,10 @@ class CandidateInteractionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("run_timer", str(events))
 
         # 30-minute test -> 00:30:00
-        self.service.repository.update_by_id(
-            "assessment_id",
+        self.service.update_test(
             self.aid,
-            {
-                "test_dates": {"Formative 1": "2026-12-02"},
-                "test_timings": {"Formative 1": {"start_time": "10:00", "end_time": "10:30"}},
-            },
-        )
-        self.service.tests.repository.update_by_id(
-            "test_id",
             self.tid,
-            {"test_date": "2026-12-02", "start_time": "10:00", "end_time": "10:30"},
+            {"date": "2026-12-02", "start_time": "10:00", "end_time": "10:30"},
         )
         with patch.object(module, "datetime", FixedDateTime):
             await self.start()
