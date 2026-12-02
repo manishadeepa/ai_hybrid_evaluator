@@ -329,7 +329,7 @@ class ResponseLifecycleService:
             except Exception as exc:
                 raise ValueError("Unable to save the Excel response; the test has not been submitted.") from exc
             record.update({"response_file": str(path), "submitted_at": _now(), "submission_receipt": "SUB-" + uuid4().hex,
-                           "submission_reason": reason})
+                           "submission_reason": reason, "evaluation_status": "Pending"})
             try:
                 print("SUBMIT TRACE 12: starting Submitted transition", flush=True)
                 result = self._transition(record, "Submitted")

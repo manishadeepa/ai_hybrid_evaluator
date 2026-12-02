@@ -293,8 +293,9 @@ class CandidateState(rx.State):
     # Test Session State
     questions: list[dict] = []  # Candidate-safe canonical snapshot tracked by Reflex.
     current_question_index: int = 0  # Always start at Question 1
-    total_time_seconds: int = 5400  # 01:30:00 (90 minutes)
-    time_display: str = "01:30:00"
+    has_timer: bool = False
+    total_time_seconds: int = 0
+    time_display: str = ""
     is_time_expired: bool = False
     is_submitting: bool = False
     timer_session_id: int = 0
@@ -708,7 +709,7 @@ class CandidateState(rx.State):
             async with self:
                 if self.timer_session_id != current_session:
                     return
-                if self.is_test_submitted or self.is_time_expired:
+                if not self.has_timer or self.is_test_submitted or self.is_time_expired:
                     return
                 if self.total_time_seconds <= 0:
                     await self.handle_time_expired()
@@ -1520,10 +1521,18 @@ class CandidateState(rx.State):
         start_dt, end_dt = _parse_test_timing_bounds(test_date_str, start_time_str, end_time_str)
         now = datetime.now(ZoneInfo("Asia/Kolkata"))
 
+        # Restart/invalidate any previous timer session on page load.
+        self.timer_session_id += 1
+        events = []
+
         if end_dt:
             if now >= end_dt:
+                self.has_timer = True
+                self.total_time_seconds = 0
+                self.time_display = "00:00:00"
                 await self.handle_time_expired()
                 return [rx.toast.info("The scheduled time for this test has ended.")]
+            self.has_timer = True
             self.total_time_seconds = max(0, int((end_dt - now).total_seconds()))
             h = self.total_time_seconds // 3600
             m = (self.total_time_seconds % 3600) // 60
@@ -1532,11 +1541,13 @@ class CandidateState(rx.State):
             if 0 < self.total_time_seconds <= 300 and not self.low_time_warning_shown:
                 self.show_low_time_warning = True
                 self.low_time_warning_shown = True
-
-        # Restart only the currently valid timer session.
-        self.timer_session_id += 1
-
-        events = [CandidateState.run_timer]
+            events.append(CandidateState.run_timer)
+        else:
+            self.has_timer = False
+            self.total_time_seconds = 0
+            self.time_display = ""
+            self.show_low_time_warning = False
+            self.low_time_warning_shown = False
 
         restore = self._restore_rte_script()
         if restore is not None:
@@ -1728,20 +1739,24 @@ class CandidateState(rx.State):
         self.auto_save_status = "Auto-saved"
 
         if end_dt:
+            self.has_timer = True
             self.total_time_seconds = max(0, int((end_dt - now).total_seconds()))
-        else:
-            self.total_time_seconds = 5400  # 01:30:00
+            h = self.total_time_seconds // 3600
+            m = (self.total_time_seconds % 3600) // 60
+            s = self.total_time_seconds % 60
+            self.time_display = f"{h:02d}:{m:02d}:{s:02d}"
 
-        h = self.total_time_seconds // 3600
-        m = (self.total_time_seconds % 3600) // 60
-        s = self.total_time_seconds % 60
-        self.time_display = f"{h:02d}:{m:02d}:{s:02d}"
-
-        self.low_time_warning_shown = False
-        if 0 < self.total_time_seconds <= 300:
-            self.show_low_time_warning = True
-            self.low_time_warning_shown = True
+            self.low_time_warning_shown = False
+            if 0 < self.total_time_seconds <= 300:
+                self.show_low_time_warning = True
+                self.low_time_warning_shown = True
+            else:
+                self.show_low_time_warning = False
         else:
+            self.has_timer = False
+            self.total_time_seconds = 0
+            self.time_display = ""
+            self.low_time_warning_shown = False
             self.show_low_time_warning = False
 
         self.is_fullscreen = False

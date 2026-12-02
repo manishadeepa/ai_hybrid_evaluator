@@ -240,7 +240,7 @@ def feedback_details_panel() -> rx.Component:
         background=COLORS["surface"],
         border=f"1px solid {_LINE}",
         border_radius="10px",
-        width="370px", min_width="340px",
+        width=["100%", "100%", "370px", "370px"], min_width="0",
         overflow="hidden", align_self="start",
     )
 
@@ -464,13 +464,13 @@ def admin_feedback_page() -> rx.Component:
                         ),
                         spacing="1",
                     ),
-                    spacing="3", align_items="end", width="100%",
+                    spacing="3", align_items="end", width="100%", flex_wrap="wrap",
                 ),
                 rx.hstack(
                     rx.vstack(
                         rx.text("Assessment", size="1", weight="medium", color=COLORS["ink"], font_family=FONT_BODY),
                         rx.select(AdminFeedbackState.assessment_options, value=AdminFeedbackState.filter_assessment,
-                                  on_change=AdminFeedbackState.set_filter_assessment, size="2", width="280px"),
+                                  on_change=AdminFeedbackState.set_filter_assessment, size="2", width=["100%", "280px", "280px", "280px"]),
                         spacing="1",
                     ),
                     rx.vstack(
@@ -484,7 +484,7 @@ def admin_feedback_page() -> rx.Component:
                         ),
                         spacing="1",
                     ),
-                    spacing="3", align_items="end", width="100%",
+                    spacing="3", align_items="end", width="100%", flex_wrap="wrap",
                 ),
             ),
             background=COLORS["surface"],
@@ -495,7 +495,7 @@ def admin_feedback_page() -> rx.Component:
         rx.hstack(
             feedback_table_card(),
             rx.cond(AdminFeedbackState.show_details_panel, feedback_details_panel()),
-            spacing="4", width="100%", align_items="start",
+            spacing="4", width="100%", align_items="start", flex_wrap="wrap",
         ),
         spacing="4", width="100%", align_items="stretch",
     )

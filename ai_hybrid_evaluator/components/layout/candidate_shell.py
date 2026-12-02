@@ -1,7 +1,7 @@
 """Shared shell for Candidate pages — unified top bar + clean white sidebar + content area."""
 
 import reflex as rx
-from ai_hybrid_evaluator.components.layout.topbar import unified_topbar
+from ai_hybrid_evaluator.components.layout.topbar import mobile_nav_drawer, unified_topbar
 from ai_hybrid_evaluator.state.auth_state import AuthState
 from ai_hybrid_evaluator.state.candidate_state import CandidateProfileState
 from ai_hybrid_evaluator.theme import COLORS, FONT_BODY
@@ -46,7 +46,7 @@ def _candidate_nav_link(label: str, route: str, icon: str, active: bool) -> rx.C
     )
 
 
-def candidate_sidebar(active: str) -> rx.Component:
+def candidate_sidebar(active: str, in_drawer: bool = False) -> rx.Component:
     return rx.box(
         rx.vstack(
             rx.text(
@@ -94,13 +94,16 @@ def candidate_sidebar(active: str) -> rx.Component:
             align_items="stretch",
         ),
         background=COLORS["surface"],
-        border_right=f"1px solid {COLORS['line']}",
-        width="240px",
-        min_width="240px",
-        height="calc(100vh - 64px)",
-        padding="1.5em 1em",
-        display="flex",
+        border_right="none" if in_drawer else f"1px solid {COLORS['line']}",
+        width="100%" if in_drawer else "240px",
+        min_width="0" if in_drawer else "240px",
+        height="100%" if in_drawer else "calc(100vh - 64px)",
+        padding="1.25em 1em",
+        display="flex" if in_drawer else ["none", "none", "none", "flex"],
         flex_direction="column",
+        overflow_y="auto",
+        overflow_x="hidden",
+        flex_shrink="0",
     )
 
 
@@ -125,21 +128,27 @@ def candidate_shell(active: str, title: str, subtitle: str, content: rx.Componen
             user_name=display_name,
             role_name="Candidate",
             avatar_initial=display_initial,
+            mobile_nav=mobile_nav_drawer(candidate_sidebar(active, in_drawer=True)),
         ),
         # Body: Sidebar + Main Content Area
         rx.hstack(
             candidate_sidebar(active),
             rx.box(
                 content,
-                padding="2em",
+                class_name="app-main-content",
+                padding=["1em", "1.25em", "1.5em", "2em"],
                 width="100%",
+                flex="1",
+                min_width="0",
                 height="calc(100vh - 64px)",
                 overflow_y="auto",
+                overflow_x="hidden",
                 background=COLORS["canvas"],
             ),
             spacing="0",
             width="100%",
             flex="1",
+            min_width="0",
             overflow="hidden",
         ),
         spacing="0",

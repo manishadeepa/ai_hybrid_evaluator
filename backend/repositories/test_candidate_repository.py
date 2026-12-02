@@ -33,9 +33,19 @@ class TestCandidateRepository:
 
         with _PERSISTENCE_LOCK:
             existing = self.get_all()
-            test_ids = {row["test_id"] for row in existing + records}
+            existing_by_test = {}
+            for row in existing:
+                existing_by_test.setdefault(row["test_id"], []).append(row)
+            records_by_test = {}
+            for row in records:
+                records_by_test.setdefault(row["test_id"], []).append(row)
+            changed_test_ids = {
+                test_id
+                for test_id in set(existing_by_test) | set(records_by_test)
+                if existing_by_test.get(test_id, []) != records_by_test.get(test_id, [])
+            }
             with ExitStack() as stack:
-                for test_id in test_ids:
+                for test_id in changed_test_ids:
                     row = next(item for item in existing + records if item["test_id"] == test_id)
                     stack.enter_context(test_mutation_guard(
                         test_id=test_id,

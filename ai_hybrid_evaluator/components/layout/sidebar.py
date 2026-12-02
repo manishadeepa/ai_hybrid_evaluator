@@ -111,7 +111,7 @@ def logout_item() -> rx.Component:
     )
 
 
-def sidebar(active: str) -> rx.Component:
+def sidebar(active: str, in_drawer: bool = False) -> rx.Component:
     return rx.box(
         rx.vstack(
             nav_link("Dashboard", "/admin/dashboard", "layout-grid", active == "dashboard"),
@@ -137,13 +137,14 @@ def sidebar(active: str) -> rx.Component:
             align_items="stretch",
         ),
         background=COLORS["surface"],
-        border_right=f"1px solid {COLORS['line']}",
-        width="240px",
-        min_width="240px",
-        height="calc(100vh - 64px)",
-        padding="1.5em 1em",
-        display="flex",
+        border_right="none" if in_drawer else f"1px solid {COLORS['line']}",
+        width="100%" if in_drawer else "240px",
+        min_width="0" if in_drawer else "240px",
+        height="100%" if in_drawer else "calc(100vh - 64px)",
+        padding="1.25em 1em",
+        display="flex" if in_drawer else ["none", "none", "none", "flex"],
         flex_direction="column",
         overflow_y="auto",
         overflow_x="hidden",
+        flex_shrink="0",
     )

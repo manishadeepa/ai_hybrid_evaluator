@@ -55,3 +55,53 @@ def test_locked_menu_retains_menu_structure_and_only_notice_action():
     notices=[node for node in walk(menu) if "show_locked_test_view_mode" in str(node.event_triggers)]
     assert notices
     assert all("facilitator_remove_test" not in str(node.event_triggers) for node in notices)
+
+
+def test_candidate_test_status_popup_only_for_all_candidates():
+    import asyncio
+    from unittest.mock import AsyncMock, patch
+
+    async def _run():
+        root = rx.State(_reflex_internal_init=True)
+        state = await root.get_state(FacilitatorState)
+        with patch.object(
+            FacilitatorState,
+            "_authorize_selected_evaluation_test",
+            new=AsyncMock(return_value=("FAC-1", "Facilitator", {"assessment_id": "A1", "test_id": "T1"})),
+        ):
+            # 1. All Candidates + Manual Evaluation -> Popup appears
+            state.selected_evaluation_candidate = "All Candidates"
+            state.show_candidate_test_status_modal = False
+            state.show_manual_eval_modal = False
+            await state.open_candidate_test_status("manual")
+            assert state.show_candidate_test_status_modal is True
+            assert state.candidate_test_status_target == "manual"
+            assert state.show_manual_eval_modal is False
+
+            # 2. All Candidates + AI Evaluation -> Popup appears
+            state.show_candidate_test_status_modal = False
+            state.show_ai_eval_modal = False
+            await state.open_candidate_test_status("ai")
+            assert state.show_candidate_test_status_modal is True
+            assert state.candidate_test_status_target == "ai"
+            assert state.show_ai_eval_modal is False
+
+            # 3. Individual Candidate + Manual Evaluation -> Starts directly without popup
+            state.selected_evaluation_candidate = "Alice (EMP001)"
+            state.show_candidate_test_status_modal = False
+            state.show_manual_eval_modal = False
+            with patch(
+                "backend.services.manual_evaluation_service.ManualEvaluationService.start_evaluation"
+            ):
+                await state.open_candidate_test_status("manual")
+            assert state.show_candidate_test_status_modal is False
+            assert state.show_manual_eval_modal is True
+
+            # 4. Individual Candidate + AI Evaluation -> Starts directly without popup
+            state.show_candidate_test_status_modal = False
+            state.show_ai_eval_modal = False
+            await state.open_candidate_test_status("ai")
+            assert state.show_candidate_test_status_modal is False
+            assert state.show_ai_eval_modal is True
+
+    asyncio.run(_run())

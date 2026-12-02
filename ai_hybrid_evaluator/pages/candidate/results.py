@@ -689,7 +689,7 @@ def _metric_cards_row() -> rx.Component:
             border_radius="12px",
             padding="1.1em 1.3em",
         ),
-        columns="4",
+        columns=rx.breakpoints(initial="1", sm="2", md="2", lg="4"),
         spacing="3",
         width="100%",
     )
@@ -830,7 +830,7 @@ def _overall_charts_row() -> rx.Component:
         candidate_dimension_bar_chart(CandidateResultsState.chart_items_test_wise, "Test-wise Performance"),
         candidate_dimension_bar_chart(CandidateResultsState.chart_items_rbt, "Performance by Bloom's Taxonomy (RBT Level)"),
         candidate_dimension_bar_chart(CandidateResultsState.chart_items_kt, "Performance by Knowledge Type"),
-        columns="3",
+        columns=rx.breakpoints(initial="1", sm="1", md="3", lg="3"),
         spacing="3",
         width="100%",
     )

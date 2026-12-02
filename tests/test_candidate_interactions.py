@@ -156,6 +156,91 @@ class CandidateInteractionTests(unittest.IsolatedAsyncioTestCase):
         from ai_hybrid_evaluator.pages.candidate.candidate_test import candidate_test_page
         self.assertIsNotNone(candidate_test_page())
 
+    async def test_untimed_test_has_no_timer_on_start_refresh_and_submit(self):
+        await self.start()
+        self.assertFalse(self.state.has_timer)
+        self.assertEqual(self.state.total_time_seconds, 0)
+        self.assertEqual(self.state.time_display, "")
+
+        # Refreshing the test page keeps timer hidden and does not schedule run_timer.
+        events = await self.state.on_test_page_load()
+        self.assertFalse(self.state.has_timer)
+        self.assertEqual(self.state.total_time_seconds, 0)
+        self.assertEqual(self.state.time_display, "")
+        self.assertNotIn("run_timer", str(events))
+
+        # Submitting an untimed test works normally.
+        await finish(self.state.confirm_submit_test())
+        self.assertTrue(self.state.is_test_submitted)
+        self.assertEqual(self.lifecycle.get_status("TEST-C", self.aid, self.tid), "Submitted")
+
+    async def test_timed_test_displays_configured_duration_and_runs_timer(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        fixed_now = datetime(2026, 12, 2, 10, 0, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz is not None else fixed_now.replace(tzinfo=None)
+
+        # 90-minute test -> 01:30:00
+        self.service.update_test(
+            self.aid,
+            self.tid,
+            {"date": "2026-12-02", "start_time": "10:00", "end_time": "11:30"},
+        )
+        with patch.object(module, "datetime", FixedDateTime), patch.object(module, "TestService", return_value=self.service.tests):
+            await self.start()
+            self.assertTrue(self.state.has_timer)
+            self.assertEqual(self.state.total_time_seconds, 5400)
+            self.assertEqual(self.state.time_display, "01:30:00")
+
+            events = await self.state.on_test_page_load()
+            self.assertTrue(self.state.has_timer)
+            self.assertEqual(self.state.total_time_seconds, 5400)
+            self.assertEqual(self.state.time_display, "01:30:00")
+            self.assertIn("run_timer", str(events))
+
+        # 30-minute test -> 00:30:00
+        self.service.update_test(
+            self.aid,
+            self.tid,
+            {"date": "2026-12-02", "start_time": "10:00", "end_time": "10:30"},
+        )
+        with patch.object(module, "datetime", FixedDateTime):
+            await self.start()
+            self.assertTrue(self.state.has_timer)
+            self.assertEqual(self.state.total_time_seconds, 1800)
+            self.assertEqual(self.state.time_display, "00:30:00")
+
+    async def test_run_timer_exits_immediately_for_untimed_test(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        class TimerState(SimpleNamespace):
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        timer = TimerState(
+            timer_session_id=1,
+            has_timer=False,
+            is_test_submitted=False,
+            is_time_expired=False,
+            total_time_seconds=0,
+            time_display="",
+            handle_time_expired=AsyncMock(),
+            low_time_warning_shown=False,
+            show_low_time_warning=False,
+        )
+        with patch.object(module.asyncio, "sleep", new=AsyncMock()):
+            await module.CandidateState.run_timer.fn(timer)
+        timer.handle_time_expired.assert_not_awaited()
+
 class AtomicWriterTests(unittest.TestCase):
     def test_transient_windows_lock_retries_without_truncation(self):
         from backend.repositories.json_repository import JSONRepository

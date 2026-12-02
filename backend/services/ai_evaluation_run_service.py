@@ -369,7 +369,15 @@ class AIEvaluationRunService:
             run['owner_process'] = _PROCESS
             run['owner_pid'] = os.getpid()
             run['error'] = ''
-            return self._save(run, facilitator_id, role)
+            saved = self._save(run, facilitator_id, role)
+            from backend.repositories.response_repository import ResponseRepository
+            from backend.services.evaluation_status_service import set_response_evaluation_status
+            response_repo = ResponseRepository(self.repository.file_path.parent / 'responses.json')
+            set_response_evaluation_status(
+                response_repo, saved.get('candidate_ids', []),
+                saved.get('assessment_id'), saved.get('test_id'), 'In Progress',
+            )
+            return saved
 
     def _next_chunk(self, run_id, token, batch_size, *, facilitator_id, role):
         with _LOCK:
@@ -456,7 +464,16 @@ class AIEvaluationRunService:
                 self._transition(run, status)
             run['current_question'] = None
             run['error'] = error
-            return self._save(run, facilitator_id, role)
+            saved = self._save(run, facilitator_id, role)
+            if saved.get('status') == 'completed':
+                from backend.repositories.response_repository import ResponseRepository
+                from backend.services.evaluation_status_service import set_response_evaluation_status
+                response_repo = ResponseRepository(self.repository.file_path.parent / 'responses.json')
+                set_response_evaluation_status(
+                    response_repo, saved.get('candidate_ids', []),
+                    saved.get('assessment_id'), saved.get('test_id'), 'Completed',
+                )
+            return saved
 
     def _attach_canonical_question_types(self, rows, test_record):
         """

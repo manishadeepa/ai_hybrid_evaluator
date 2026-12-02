@@ -38,6 +38,26 @@ class ManualEvaluationService:
             test_name=test_name,
         )
 
+    def start_evaluation(
+        self,
+        *,
+        candidate_id: str,
+        assessment_id: str,
+        test_id: str,
+        facilitator_id: str,
+        role: str,
+    ) -> list[dict]:
+        """Mark a submitted candidate response as In Progress when manual evaluation starts."""
+        if not candidate_id:
+            raise ValueError("Candidate ID is required.")
+        test = self.tests.authorize_evaluation(test_id, facilitator_id, role)
+        if test["assessment_id"] != assessment_id:
+            raise ValueError("Evaluation identity does not match the selected assessment/test.")
+        from backend.repositories.response_repository import ResponseRepository
+        from backend.services.evaluation_status_service import set_response_evaluation_status
+        response_repo = ResponseRepository(self.repository.storage.file_path.parent / "responses.json")
+        return set_response_evaluation_status(response_repo, [candidate_id], assessment_id, test_id, "In Progress")
+
     def evaluate_and_save(
         self,
         candidate_id: str,
@@ -182,6 +202,7 @@ class ManualEvaluationService:
             "assessment_name": assessment_name,
             "test_name": test_name,
             "evaluation_type": "manual",
+            "evaluation_status": "completed",
             "evaluated_by": facilitator_id,
             "evaluated_by_id": facilitator_id,
             "evaluated_at": datetime.now().isoformat(timespec="seconds"),
@@ -191,11 +212,16 @@ class ManualEvaluationService:
             "questions": questions,
         }
 
-        return self.repository.save(
+        saved = self.repository.save(
             evaluation,
             facilitator_id=facilitator_id,
             role=role,
         )
+        from backend.repositories.response_repository import ResponseRepository
+        from backend.services.evaluation_status_service import set_response_evaluation_status
+        response_repo = ResponseRepository(self.repository.storage.file_path.parent / "responses.json")
+        set_response_evaluation_status(response_repo, [candidate_id], test["assessment_id"], test_id, "Completed")
+        return saved
 
     def update_review_result(self, candidate_id, assessment_name, test_name, test_id, question_no, *,
                              awarded_marks=None, justification=None, remarks=None,
