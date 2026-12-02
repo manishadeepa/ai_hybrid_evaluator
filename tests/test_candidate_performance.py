@@ -145,7 +145,7 @@ class CandidatePerformanceTests(unittest.IsolatedAsyncioTestCase):
         class TimerState(SimpleNamespace):
             async def __aenter__(self): return self
             async def __aexit__(self, *args): return False
-        timer=TimerState(timer_session_id=1,is_test_submitted=False,is_time_expired=False,
+        timer=TimerState(timer_session_id=1,has_timer=True,is_test_submitted=False,is_time_expired=False,
             total_time_seconds=3,time_display='',handle_time_expired=AsyncMock(),
             low_time_warning_shown=False,show_low_time_warning=False)
         with patch.object(fixtures.module.asyncio, 'sleep', new=AsyncMock()) as sleep:

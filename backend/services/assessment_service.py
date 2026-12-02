@@ -120,9 +120,11 @@ class AssessmentService:
                     assignments.save_all(planned)
                 self.repository.save(record)
             except (ValueError, OSError):
-                self.tests.repository.save_all(previous_tests)
-                if assignments.get_all() != previous_assignments:
-                    assignments.save_all(previous_assignments)
+                from backend.database.mysql_unit_of_work import in_write_unit_of_work
+                if not in_write_unit_of_work():
+                    self.tests.repository.save_all(previous_tests)
+                    if assignments.get_all() != previous_assignments:
+                        assignments.save_all(previous_assignments)
                 raise
             return self.tests.populate_assessment(record)
 
@@ -148,9 +150,11 @@ class AssessmentService:
                     assignments.save_all(planned)
                 self.repository.delete(assessment_id)
             except (ValueError, OSError):
-                self.tests.repository.save_all(previous_tests)
-                if assignments.get_all() != previous_assignments:
-                    assignments.save_all(previous_assignments)
+                from backend.database.mysql_unit_of_work import in_write_unit_of_work
+                if not in_write_unit_of_work():
+                    self.tests.repository.save_all(previous_tests)
+                    if assignments.get_all() != previous_assignments:
+                        assignments.save_all(previous_assignments)
                 raise
             return True
 

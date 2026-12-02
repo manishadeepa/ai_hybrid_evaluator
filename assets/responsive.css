@@ -1,0 +1,56 @@
+/* Global responsive rules for GenAI Hybrid Evaluator — preserves TVS branding & compact dialogs */
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
+  max-width: 100vw;
+  overflow-x: hidden;
+}
+
+.app-main-content {
+  min-width: 0 !important;
+  max-width: 100% !important;
+}
+
+.app-main-content > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Keep tables usable on narrow screens without breaking page width */
+.app-main-content .rt-TableRoot,
+.app-main-content .rt-ScrollAreaRoot {
+  max-width: 100% !important;
+  overflow-x: auto !important;
+}
+
+/* Preserve each dialog's compact width; only constrain height and small mobile screens */
+.rt-DialogContent,
+.rt-AlertDialogContent {
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+}
+
+@media (max-width: 520px) {
+  .rt-DialogContent,
+  .rt-AlertDialogContent {
+    max-width: calc(100vw - 24px) !important;
+  }
+}
+
+/* Responsive table wrapper for custom hstack/vstack tables */
+.app-scroll-x {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Mobile / small tablet adjustments */
+@media (max-width: 767px) {
+  .app-main-content .rt-Heading {
+    word-break: break-word;
+  }
+}

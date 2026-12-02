@@ -359,7 +359,7 @@ def _load_workspace_snapshot(scope, papers, upload_dir, ai_results, include_prog
     from backend.database.mysql_unit_of_work import mysql_read_scope
     from contextlib import nullcontext
     aid, assessment_name, test_name, candidate = scope
-    snapshot = {"scope": list(scope), "results": {}, "response": {}, "papers": {}, "errors": []}
+    snapshot = {"scope": list(scope), "results": {}, "response": {}, "papers": {}, "in_progress_by_test": {}, "submitted_by_test": {}, "errors": []}
     if not (aid or assessment_name):
         return snapshot
     store = active_mysql_store()
@@ -370,12 +370,51 @@ def _load_workspace_snapshot(scope, papers, upload_dir, ai_results, include_prog
             catalog = service.assessments.load_assessments()
             matches = [a for a in catalog if (a.get("assessment_id") == aid if aid else a["name"] == assessment_name)]
             if len(matches) == 1:
-                for result in service.list_results(assessment_id=matches[0]["assessment_id"]):
+                target_aid = matches[0]["assessment_id"]
+                for result in service.list_results(assessment_id=target_aid):
                     display = _authoritative_result_display(result)
                     snapshot["results"][f"{display['candidate_label']}:{display['test_name']}"] = display
                 if include_progress:
                     snapshot["progress"] = AssessmentProgressService(service.assessments).get_progress(
-                        matches[0]["assessment_id"], ai_results)
+                        target_aid, ai_results)
+                in_progress_by_test: dict[str, set[str]] = {}
+                submitted_by_test: dict[str, set[str]] = {}
+                try:
+                    from backend.repositories.response_repository import ResponseRepository
+                    for resp in ResponseRepository().get_all():
+                        if resp.get("assessment_id") == target_aid:
+                            tid = str(resp.get("test_id", "") or "")
+                            cid = str(resp.get("candidate_id", "") or "")
+                            if tid and cid:
+                                if resp.get("status") == "Submitted":
+                                    submitted_by_test.setdefault(tid, set()).add(cid)
+                                if resp.get("evaluation_status") == "In Progress":
+                                    in_progress_by_test.setdefault(tid, set()).add(cid)
+                except Exception:
+                    pass
+                try:
+                    from backend.repositories.test_candidate_repository import TestCandidateRepository
+                    for tc in TestCandidateRepository().get_all():
+                        if tc.get("assessment_id") == target_aid and tc.get("status") == "Submitted":
+                            tid = str(tc.get("test_id", "") or "")
+                            cid = str(tc.get("candidate_id", "") or "")
+                            if tid and cid:
+                                submitted_by_test.setdefault(tid, set()).add(cid)
+                except Exception:
+                    pass
+                try:
+                    from backend.repositories.ai_evaluation_run_repository import AIEvaluationRunRepository
+                    for run in AIEvaluationRunRepository().get_all():
+                        if run.get("assessment_id") == target_aid and run.get("status") in ("running", "stop_requested", "paused"):
+                            tid = str(run.get("test_id", "") or "")
+                            if tid:
+                                for cid in run.get("candidate_ids", []):
+                                    if cid:
+                                        in_progress_by_test.setdefault(tid, set()).add(str(cid))
+                except Exception:
+                    pass
+                snapshot["in_progress_by_test"] = {tid: sorted(cids) for tid, cids in in_progress_by_test.items()}
+                snapshot["submitted_by_test"] = {tid: sorted(cids) for tid, cids in submitted_by_test.items()}
         except (ValueError, OSError) as exc:
             import logging
             logging.getLogger(__name__).exception("Unable to refresh assessment results")
@@ -7255,6 +7294,34 @@ class FacilitatorState(rx.State):
                     except Exception:
                         return raw[:16]
 
+            completed_cids: set[str] = set()
+            in_progress_cids: set[str] = set()
+            if match:
+                a_id = match.get("assessment_id", "")
+                t_id = (match.get("test_ids") or {}).get(test_name, "")
+                for res_row in self.assessment_evaluation_results.values():
+                    if (
+                        isinstance(res_row, dict)
+                        and res_row.get("assessment_id") == a_id
+                        and res_row.get("test_id") == t_id
+                        and res_row.get("evaluation_status") == "completed"
+                    ):
+                        completed_cids.add(str(res_row.get("candidate_id", "")).strip().casefold())
+                if t_id:
+                    for cid in ((self._workspace_snapshot.get("in_progress_by_test") or {}).get(t_id, []) or []):
+                        in_progress_cids.add(str(cid).strip().casefold())
+                    try:
+                        from backend.repositories.response_repository import ResponseRepository
+                        for resp in ResponseRepository().get_all():
+                            if (
+                                resp.get("assessment_id") == a_id
+                                and resp.get("test_id") == t_id
+                                and resp.get("evaluation_status") == "In Progress"
+                            ):
+                                in_progress_cids.add(str(resp.get("candidate_id", "")).strip().casefold())
+                    except Exception:
+                        pass
+
             result = []
             if match:
                 for idx, c in enumerate(match.get("candidate_details", [])):
@@ -7263,10 +7330,25 @@ class FacilitatorState(rx.State):
                     label = f"{cand_name} ({cand_id})" if cand_name and cand_id else (cand_name or cand_id)
                     is_submitted = label in submitted_set or cand_id.casefold() in seen or cand_name.casefold() in seen
                     status = "Submitted" if is_submitted else "Not Submitted"
+                    cid_key = cand_id.casefold()
+                    if cid_key in completed_cids:
+                        eval_status = "Completed"
+                    elif cid_key in in_progress_cids:
+                        eval_status = "In Progress"
+                    elif is_submitted:
+                        eval_status = "Pending"
+                    else:
+                        eval_status = "-"
                     display_name = cand_name if cand_name else cand_id
                     raw_ts = submitted_at_map.get(cand_id.casefold(), "")
                     submitted_on = _fmt_ts(raw_ts) if is_submitted else "-"
-                    result.append({"sno": str(idx + 1), "name": display_name, "status": status, "submitted_on": submitted_on})
+                    result.append({
+                        "sno": str(idx + 1),
+                        "name": display_name,
+                        "status": status,
+                        "eval_status": eval_status,
+                        "submitted_on": submitted_on,
+                    })
             return result
 
         return await asyncio.to_thread(globals().get("_run_with_mysql_uow") or (lambda fn: fn()), _compute)
@@ -7299,14 +7381,17 @@ class FacilitatorState(rx.State):
         if not aid or not tid:
             return {**empty, "status": "Unable to load"}
         ids = assessment.get("assigned_candidates") or [row.get("emp_id", "") for row in assessment.get("candidate_details", [])]
+        submitted_map = snapshot.get("submitted_by_test")
+        effective_ids = (submitted_map.get(tid) or ids) if isinstance(submitted_map, dict) else ids
         rows = list(self.assessment_evaluation_results.values())
-        overall = summarize_evaluation(aid, tid, ids, rows)
+        in_progress_ids = (snapshot.get("in_progress_by_test") or {}).get(tid, [])
+        overall = summarize_evaluation(aid, tid, effective_ids, rows, in_progress_ids=in_progress_ids)
         label = self.selected_evaluation_candidate
         selected = None if label in ("", "All Candidates", "No candidates assigned") else _evaluation_candidate_id(label)
         revision = self._last_ai_revision
         active = (len(revision) >= 8 and tuple(revision[6:8]) == (aid, tid)
                   and self.ai_run_status in ("running", "stop_requested", "paused"))
-        summary = summarize_evaluation(aid, tid, ids, rows, candidate_id=selected, active=active)
+        summary = summarize_evaluation(aid, tid, effective_ids if selected is None else ids, rows, candidate_id=selected, active=active, in_progress_ids=in_progress_ids)
         return {**summary, "test_completed_count": overall["completed"]}
 
     @rx.var(cache=True)
@@ -7794,11 +7879,32 @@ class FacilitatorState(rx.State):
 
     async def open_manual_eval_modal(self):
         try:
-            await self._authorize_selected_evaluation_test()
+            facilitator_id, role, test = await self._authorize_selected_evaluation_test()
         except ValueError as exc:
             return rx.toast.error(str(exc))
         if self.selected_evaluation_candidate == "All Candidates":
             return rx.toast.warning("Select one candidate for manual evaluation.")
+        candidate_id = _evaluation_candidate_id(self.selected_evaluation_candidate)
+        if candidate_id:
+            try:
+                await asyncio.to_thread(
+                    ManualEvaluationService().start_evaluation,
+                    candidate_id=candidate_id,
+                    assessment_id=test["assessment_id"],
+                    test_id=test["test_id"],
+                    facilitator_id=facilitator_id,
+                    role=role,
+                )
+                snapshot = dict(self._workspace_snapshot)
+                in_prog = {k: list(v) for k, v in (snapshot.get("in_progress_by_test") or {}).items()}
+                current_ids = list(in_prog.get(test["test_id"], []))
+                if candidate_id not in current_ids:
+                    current_ids.append(candidate_id)
+                in_prog[test["test_id"]] = current_ids
+                snapshot["in_progress_by_test"] = in_prog
+                self._workspace_snapshot = snapshot
+            except (ValueError, OSError):
+                pass
         self.manual_eval_q_index = 0
         self.show_manual_eval_modal = True
 
@@ -7973,6 +8079,10 @@ class FacilitatorState(rx.State):
         k = f"{candidate_id}:{test_name}"
         saved_results = dict(self.assessment_evaluation_results)
         saved_results[k] = {
+            "candidate_id": candidate_id,
+            "assessment_id": test["assessment_id"],
+            "test_id": test["test_id"],
+            "evaluation_status": "completed",
             "score": disp_score,
             "marks_obtained": total_awarded,
             "max_marks": total_max,

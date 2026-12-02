@@ -122,38 +122,41 @@ def test_header() -> rx.Component:
 
             # Column 3 (Right): Timer Box + Submit Test Button
             rx.hstack(
-                # Timer box
-                rx.box(
-                    rx.hstack(
-                        rx.icon(
-                            "clock",
-                            size=18,
-                            color=rx.cond(CandidateState.is_time_expired, "#DC2626", "#4B5563"),
-                        ),
-                        rx.vstack(
-                            rx.text(
-                                rx.cond(CandidateState.is_time_expired, "Time Expired", "Time Remaining"),
-                                font_family=FONT_BODY,
-                                size="1",
-                                color=rx.cond(CandidateState.is_time_expired, "#DC2626", "#6B7280"),
+                # Timer box (shown only when the test has a configured duration/timing)
+                rx.cond(
+                    CandidateState.has_timer,
+                    rx.box(
+                        rx.hstack(
+                            rx.icon(
+                                "clock",
+                                size=18,
+                                color=rx.cond(CandidateState.is_time_expired, "#DC2626", "#4B5563"),
                             ),
-                            rx.text(
-                                CandidateState.time_display,
-                                font_family="monospace",
-                                size="3",
-                                weight="bold",
-                                color=rx.cond(CandidateState.is_time_expired, "#DC2626", "#111827"),
+                            rx.vstack(
+                                rx.text(
+                                    rx.cond(CandidateState.is_time_expired, "Time Expired", "Time Remaining"),
+                                    font_family=FONT_BODY,
+                                    size="1",
+                                    color=rx.cond(CandidateState.is_time_expired, "#DC2626", "#6B7280"),
+                                ),
+                                rx.text(
+                                    CandidateState.time_display,
+                                    font_family="monospace",
+                                    size="3",
+                                    weight="bold",
+                                    color=rx.cond(CandidateState.is_time_expired, "#DC2626", "#111827"),
+                                ),
+                                spacing="0",
+                                align_items="start",
                             ),
-                            spacing="0",
-                            align_items="start",
+                            spacing="2",
+                            align_items="center",
                         ),
-                        spacing="2",
-                        align_items="center",
+                        border=rx.cond(CandidateState.is_time_expired, "1px solid #FDA29B", "1px solid #E5E7EB"),
+                        border_radius="8px",
+                        padding="0.35em 0.9em",
+                        background=rx.cond(CandidateState.is_time_expired, "#FEF2F2", "white"),
                     ),
-                    border=rx.cond(CandidateState.is_time_expired, "1px solid #FDA29B", "1px solid #E5E7EB"),
-                    border_radius="8px",
-                    padding="0.35em 0.9em",
-                    background=rx.cond(CandidateState.is_time_expired, "#FEF2F2", "white"),
                 ),
 
                 # Submit Test button
@@ -1165,9 +1168,9 @@ def question_navigation_sidebar() -> rx.Component:
         question_navigation_card(),
         instructions_card(),
         spacing="3",
-        width="310px",
-        min_width="290px",
-        max_width="340px",
+        width=["100%", "100%", "100%", "310px"],
+        min_width="0",
+        max_width=["100%", "100%", "100%", "340px"],
         flex_shrink="0",
     )
 
@@ -2319,28 +2322,31 @@ def candidate_test_page() -> rx.Component:
                         test_header(),
                         # Main Body: Active Question Area (flex="1") + Question Navigation Sidebar (width="310px")
                         rx.box(
-                            rx.hstack(
+                            rx.flex(
                                 rx.box(
                                     rx.cond(
                                         CandidateState.current_question_type == "Objective",
                                         objective_question_card(),
-                                        rx.hstack(
+                                        rx.flex(
                                             question_card(),
                                             answer_card(),
                                             spacing="3",
                                             width="100%",
+                                            flex_direction=["column", "column", "row", "row"],
                                             align_items="stretch",
                                         ),
                                     ),
                                     flex="1",
+                                    min_width="0",
                                     width="100%",
                                 ),
                                 question_navigation_sidebar(),
-                                spacing="4",
+                                gap="1em",
                                 width="100%",
+                                flex_direction=["column", "column", "column", "row"],
                                 align_items="start",
                             ),
-                            padding="1.8em 2.5em",
+                            padding=["1em", "1.25em", "1.5em", "1.8em 2.5em"],
                             width="100%",
                             flex="1",
                             background="#F9FAFB",

@@ -31,7 +31,7 @@ from ai_hybrid_evaluator.pages.candidate.profile import candidate_profile_page
 from ai_hybrid_evaluator.pages.candidate.results import candidate_results_page
 
 app = rx.App(
-    stylesheets=FONT_STYLESHEETS,
+    stylesheets=FONT_STYLESHEETS + ["/responsive.css"],
 )
 
 app.add_page(home_page, route="/", title="Gen AI Hybrid Evaluator")

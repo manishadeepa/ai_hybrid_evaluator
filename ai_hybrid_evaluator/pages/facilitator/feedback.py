@@ -195,7 +195,7 @@ def feedback_page_content() -> rx.Component:
                             padding="1.1em 0.8em",
                             width="100%",
                         ),
-                        columns="3",
+                        columns=rx.breakpoints(initial="1", sm="1", md="2", lg="3"),
                         spacing="3",
                         width="100%",
                         margin_y="1.2em",

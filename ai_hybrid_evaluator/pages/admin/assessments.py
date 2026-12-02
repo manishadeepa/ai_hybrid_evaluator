@@ -1518,7 +1518,7 @@ def feedback_type_dialog() -> rx.Component:
                         on_click=AdminState.open_candidate_feedback_builder,
                         width="100%",
                     ),
-                    columns="2",
+                    columns=rx.breakpoints(initial="1", sm="1", md="2", lg="2"),
                     spacing="3",
                     width="100%",
                 ),
