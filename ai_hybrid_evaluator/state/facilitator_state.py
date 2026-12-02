@@ -8116,6 +8116,12 @@ class FacilitatorState(rx.State):
                 await self._authorize_selected_evaluation_test()
             except ValueError as exc:
                 return rx.toast.error(str(exc))
+            if self.selected_evaluation_candidate != "All Candidates":
+                self.show_candidate_test_status_modal = False
+                if target == "manual":
+                    return await self.open_manual_eval_modal()
+                self.open_ai_eval_modal()
+                return
         self.candidate_test_status_target = target
         self.show_candidate_test_status_modal = True
 
