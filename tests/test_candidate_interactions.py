@@ -172,7 +172,7 @@ class CandidateInteractionTests(unittest.IsolatedAsyncioTestCase):
         # Submitting an untimed test works normally.
         await finish(self.state.confirm_submit_test())
         self.assertTrue(self.state.is_test_submitted)
-        self.assertEqual(self.lifecycle.get_status("TEST-C", self.aid, self.tid), "Pending")
+        self.assertEqual(self.lifecycle.get_status("TEST-C", self.aid, self.tid), "Submitted")
 
     async def test_timed_test_displays_configured_duration_and_runs_timer(self):
         from datetime import datetime
@@ -186,13 +186,18 @@ class CandidateInteractionTests(unittest.IsolatedAsyncioTestCase):
                 return fixed_now if tz is not None else fixed_now.replace(tzinfo=None)
 
         # 90-minute test -> 01:30:00
-        self.service.assessments.update_by_id(
+        self.service.repository.update_by_id(
             "assessment_id",
             self.aid,
             {
                 "test_dates": {"Formative 1": "2026-12-02"},
                 "test_timings": {"Formative 1": {"start_time": "10:00", "end_time": "11:30"}},
             },
+        )
+        self.service.tests.repository.update_by_id(
+            "test_id",
+            self.tid,
+            {"test_date": "2026-12-02", "start_time": "10:00", "end_time": "11:30"},
         )
         with patch.object(module, "datetime", FixedDateTime):
             await self.start()
@@ -207,13 +212,18 @@ class CandidateInteractionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("run_timer", str(events))
 
         # 30-minute test -> 00:30:00
-        self.service.assessments.update_by_id(
+        self.service.repository.update_by_id(
             "assessment_id",
             self.aid,
             {
                 "test_dates": {"Formative 1": "2026-12-02"},
                 "test_timings": {"Formative 1": {"start_time": "10:00", "end_time": "10:30"}},
             },
+        )
+        self.service.tests.repository.update_by_id(
+            "test_id",
+            self.tid,
+            {"test_date": "2026-12-02", "start_time": "10:00", "end_time": "10:30"},
         )
         with patch.object(module, "datetime", FixedDateTime):
             await self.start()
